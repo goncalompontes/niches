@@ -39,6 +39,30 @@ namespace niches {
         static constexpr let has_niche = false;
     };
 
+    // Inherit from this to opt a type you own into automatic niche
+    // derivation without writing a separate AllowNicheDerivation<T>
+    // specialization - `struct MyType : niches::DeriveNiche { ... };`.
+    // Only meaningful for types that aren't already trivially copyable
+    // (those are covered automatically); see AllowNicheDerivation for why
+    // this is opt-in at all.
+    struct DeriveNiche {};
+
+    // Gate for the automatic, no-annotation derive path: trivially
+    // copyable types are always safe to peek/poke bytes on (the object
+    // representation *is* the value - same guarantee std::memcpy and
+    // atomics already rely on), so those are covered unconditionally. Any
+    // other class type must opt in explicitly, either by inheriting from
+    // DeriveNiche (the default check here already recognizes that) or, for
+    // a type you can't modify - a third-party type - by specializing this
+    // trait directly. Opting in a type that isn't actually safe (one whose
+    // "spare-looking" bytes are secretly meaningful in some state, e.g. an
+    // SSO buffer) means the derived niche will silently corrupt that type
+    // the first time something writes a sentinel into it - only opt in a
+    // type you've verified is safe to treat as raw bytes.
+    template <typename T> struct AllowNicheDerivation {
+        static constexpr let value = std::is_base_of_v<DeriveNiche, T>;
+    };
+
     static fn constexpr all_ones_mask(const std::size_t width)->std::uint64_t {
         return width >= sizeof(std::uint64_t) ? ~std::uint64_t{0}
                                               : (std::uint64_t{1} << (width * 8)) - 1;
@@ -121,7 +145,8 @@ namespace niches {
     }
 
     template <typename T>
-        requires std::is_class_v<T>
+        requires std::is_class_v<T> &&
+                 (std::is_trivially_copyable_v<T> || AllowNicheDerivation<T>::value)
     struct Niche<T> {
         static constexpr let has_niche = [] {
             let found = false;

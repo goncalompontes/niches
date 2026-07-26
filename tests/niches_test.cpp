@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <cstddef>
+#include <type_traits>
 
 #include "niches/niches.hpp"
 
@@ -38,7 +39,39 @@ namespace {
         bool flag;
     };
 
+    // A user-declared destructor (even an empty one) makes a type not
+    // trivially copyable, without needing any real resource-owning
+    // semantics - enough to exercise the opt-in gate.
+    struct NonTrivialNotOptedIn {
+        int payload;
+        bool flag;
+        ~NonTrivialNotOptedIn() {
+        }
+    };
+
+    struct NonTrivialOptedInViaTag : niches::DeriveNiche {
+        int payload;
+        bool flag;
+        ~NonTrivialOptedInViaTag() {
+        }
+    };
+
+    struct NonTrivialOptedInViaTrait {
+        int payload;
+        bool flag;
+        ~NonTrivialOptedInViaTrait() {
+        }
+    };
+
 } // namespace
+
+// Simulates opting in a type you don't own (can't add a DeriveNiche base
+// to it) by specializing the trait directly instead.
+namespace niches {
+    template <> struct AllowNicheDerivation<NonTrivialOptedInViaTrait> {
+        static constexpr bool value = true;
+    };
+} // namespace niches
 
 TEST_CASE("Niche<T> reports no niche by default") {
     CHECK_FALSE(niches::Niche<int>::has_niche);
@@ -112,4 +145,26 @@ TEST_CASE("Niche<T> derives from private/protected members too") {
 
     CHECK(niches::Niche<AllPrivate>::has_niche);
     CHECK(niches::Niche<AllPrivate>::range.width == sizeof(bool));
+}
+
+TEST_CASE("Niche<T> refuses non-trivially-copyable types that haven't opted in") {
+    CHECK_FALSE(std::is_trivially_copyable_v<NonTrivialNotOptedIn>);
+    CHECK_FALSE(niches::AllowNicheDerivation<NonTrivialNotOptedIn>::value);
+    CHECK_FALSE(niches::Niche<NonTrivialNotOptedIn>::has_niche);
+}
+
+TEST_CASE("Niche<T> derives for a non-trivially-copyable type opted in via DeriveNiche") {
+    CHECK_FALSE(std::is_trivially_copyable_v<NonTrivialOptedInViaTag>);
+    CHECK(niches::AllowNicheDerivation<NonTrivialOptedInViaTag>::value);
+    CHECK(niches::Niche<NonTrivialOptedInViaTag>::has_niche);
+    CHECK(niches::Niche<NonTrivialOptedInViaTag>::range.offset ==
+          offsetof(NonTrivialOptedInViaTag, flag));
+}
+
+TEST_CASE("Niche<T> derives for a non-trivially-copyable type opted in via AllowNicheDerivation") {
+    CHECK_FALSE(std::is_trivially_copyable_v<NonTrivialOptedInViaTrait>);
+    CHECK(niches::AllowNicheDerivation<NonTrivialOptedInViaTrait>::value);
+    CHECK(niches::Niche<NonTrivialOptedInViaTrait>::has_niche);
+    CHECK(niches::Niche<NonTrivialOptedInViaTrait>::range.offset ==
+          offsetof(NonTrivialOptedInViaTrait, flag));
 }
