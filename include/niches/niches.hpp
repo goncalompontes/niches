@@ -301,13 +301,30 @@ namespace niches {
         }();
     };
 
+    // The smallest unsigned integer type that can represent Count distinct
+    // discriminant values (0..Count-1) - mirrors rustc's own minimal-width
+    // tag selection instead of always paying for a full std::size_t.
+    template <std::size_t Count>
+    using DiscriminantType =
+        std::conditional_t<(Count <= 256), std::uint8_t,
+                           std::conditional_t<(Count <= 65536), std::uint16_t,
+                                              std::conditional_t<(Count <= (std::size_t{1} << 32)),
+                                                                 std::uint32_t, std::uint64_t>>>;
+
     // A general tagged union over Ts... - correct for any combination of
-    // alternative types, with no niche awareness yet: index_ is a real,
-    // always-present discriminant. Niche-based elimination of that
-    // discriminant, where the specific set of Ts... allows it, is a
-    // separate layer to be added on top of this foundation.
+    // alternative types. index_ is always physically present here (this is
+    // the tagged layout, not niche-filling storage), but it's shrunk to the
+    // smallest type that fits sizeof...(Ts) values, and whatever spare
+    // patterns that leaves are exposed as a real niche via
+    // Niche<Variant<Ts...>> below. Actually eliminating index_ entirely by
+    // reusing a donor alternative's own niche - what VariantLayout above
+    // decides is *possible* - would need Variant's storage/construction to
+    // switch representations at compile time; that's a separate, larger
+    // layer still to be built on top of this foundation.
     template <typename... Ts> class Variant {
         public:
+        using Discriminant = DiscriminantType<sizeof...(Ts)>;
+
         template <typename T> static fn create(T value) noexcept -> Variant {
             Variant v(index_of_v<T, Ts...>);
             ::new (static_cast<void*>(&v.storage_)) T(std::move(value));
@@ -335,7 +352,15 @@ namespace niches {
         }
 
         fn index() const noexcept -> std::size_t {
-            return self->index_;
+            return static_cast<std::size_t>(self->index_);
+        }
+
+        // Public so Niche<Variant<Ts...>> can locate the discriminant
+        // field without needing friend access - Variant<Ts...> is
+        // standard-layout (both members share private access, no virtual
+        // functions), so offsetof on it is well-defined.
+        static constexpr fn discriminant_offset() -> std::size_t {
+            return offsetof(Variant, index_);
         }
 
         template <typename T> fn holds() const noexcept -> bool {
@@ -382,8 +407,26 @@ namespace niches {
         static constexpr let storage_size = std::max({sizeof(Ts)...});
         static constexpr let storage_align = std::max({alignof(Ts)...});
 
-        std::size_t index_;
+        Discriminant index_;
         alignas(storage_align) unsigned char storage_[storage_size];
+    };
+
+    // Variant<Ts...>'s own (shrunk) discriminant is a genuine niche
+    // source: create<T> only ever writes [0, sizeof...(Ts) - 1] into it,
+    // so any other bit pattern the field can hold is never produced -
+    // exactly the same "excluded pattern" reasoning as NonZero<T>/
+    // NonNull<T>, just on a synthesized tag field instead of a payload.
+    // This is independent of, and strictly simpler than, VariantLayout's
+    // niche_optimizable: that decides whether index_ could be eliminated
+    // entirely by reusing a donor alternative's own niche, which isn't
+    // wired into Variant's actual storage yet (see the comment above the
+    // class). This specialization only ever describes the always-present
+    // tagged layout that exists today.
+    template <typename... Ts> struct Niche<Variant<Ts...>> {
+        using V = Variant<Ts...>;
+        static constexpr let range = Range::create(
+            V::discriminant_offset(), sizeof(typename V::Discriminant), 0, sizeof...(Ts) - 1);
+        static constexpr let has_niche = available(range) > 0;
     };
 } // namespace niches
 

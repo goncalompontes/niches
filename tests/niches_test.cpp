@@ -444,7 +444,8 @@ TEST_CASE("VariantLayout handles a real 4-way mix of dataful alternatives") {
     CHECK(L::niche_optimizable);
 }
 
-TEST_CASE("Variant<Ts...> nests correctly, but the outer Variant exposes no niche yet") {
+TEST_CASE("Variant<Ts...> nests correctly, and the outer Variant now exposes its own discriminant "
+          "as a niche") {
     using Inner = niches::Variant<bool, int>;
     using Outer = niches::Variant<Inner, BiggerWithNiche>;
 
@@ -453,22 +454,49 @@ TEST_CASE("Variant<Ts...> nests correctly, but the outer Variant exposes no nich
     CHECK(v.get<Inner>().holds<bool>());
     CHECK(v.get<Inner>().get<bool>() == true);
 
-    // Known, currently-unimplemented gap (see the writeup): Niche<Variant<Ts...>>
-    // has no specialization at all yet, so nesting never benefits from a
-    // niche today, regardless of whether VariantLayout says one exists.
-    CHECK_FALSE(niches::Niche<Outer>::has_niche);
+    // Niche<Variant<Ts...>> now exists: Outer has 2 alternatives, so its
+    // shrunk discriminant is a std::uint8_t holding only {0, 1} - every
+    // other pattern that byte can take is a real, unused niche.
+    CHECK(niches::Niche<Outer>::has_niche);
+    CHECK(niches::Niche<Outer>::range.offset == Outer::discriminant_offset());
+    CHECK(niches::Niche<Outer>::range.width == sizeof(Outer::Discriminant));
+    CHECK(niches::Niche<Outer>::range.valid_start == 0);
+    CHECK(niches::Niche<Outer>::range.valid_end == 1);
 }
 
-TEST_CASE("Variant<Ts...>'s own discriminant is never exposed as a niche, even when tagged") {
-    // index_ is always a full std::size_t, storing only sizeof...(Ts)
-    // distinct small values - a two-alternative Variant<bool, char> wastes
-    // almost all of an 8-byte field's range, and Niche<Variant<...>> is
-    // unconditionally false regardless, since Variant isn't trivially
-    // copyable and has no Niche<> specialization of its own. Known gap:
-    // rustc both shrinks a tagged enum's discriminant to the minimal
-    // fitting integer type AND still tries to find a niche in it.
+TEST_CASE("Variant<Ts...>'s own discriminant is shrunk to fit and exposed as a niche") {
+    // index_ used to be a full std::size_t no matter how few alternatives
+    // there were - a two-alternative Variant<bool, char> wasted almost all
+    // of an 8-byte field's range and exposed no niche of its own. It's now
+    // shrunk to the smallest type that can hold sizeof...(Ts) values, and
+    // whatever spare patterns that leaves are exposed as a niche - the same
+    // "shrink the tag, then still try to find a niche in it" rustc does for
+    // ordinary tagged enums.
     using V = niches::Variant<bool, char>;
-    CHECK(sizeof(V) == 16);
+    CHECK(std::is_same_v<V::Discriminant, std::uint8_t>);
+    CHECK(sizeof(V) == 2);
     CHECK(sizeof(std::size_t) == 8);
-    CHECK_FALSE(niches::Niche<V>::has_niche);
+
+    CHECK(niches::Niche<V>::has_niche);
+    CHECK(niches::Niche<V>::range.offset == V::discriminant_offset());
+    CHECK(niches::Niche<V>::range.width == 1);
+    CHECK(niches::Niche<V>::range.valid_start == 0);
+    CHECK(niches::Niche<V>::range.valid_end == 1);
+}
+
+TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() correctly across all "
+          "alternatives") {
+    // Shrinking index_'s storage type must not change which alternative
+    // move/destroy/holds/get dispatch to - regression check against the
+    // discriminant type change itself, independent of the niche exposure.
+    using V = niches::Variant<TrackBool, TrackInt>;
+    {
+        auto v = V::create<TrackInt>(TrackInt(7));
+        TrackInt::int_destroyed = 0;
+        TrackBool::bool_destroyed = 0;
+        CHECK(v.holds<TrackInt>());
+        CHECK(v.get<TrackInt>().value == 7);
+    }
+    CHECK(TrackInt::int_destroyed == 1);
+    CHECK(TrackBool::bool_destroyed == 0);
 }
