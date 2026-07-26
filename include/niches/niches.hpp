@@ -4,10 +4,14 @@
 
 #ifndef NICHES_NICHES_H
 #define NICHES_NICHES_H
+#include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <meta>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 #pragma push_macro("let")
 #pragma push_macro("fn")
@@ -182,6 +186,107 @@ namespace niches {
     struct Niche<T> {
         static constexpr let range = find_niche<T>();
         static constexpr let has_niche = range.width != 0;
+    };
+
+    // Finds T's position among Ts...; ill-formed if T doesn't appear
+    // exactly once, the same way std::variant treats an ambiguous or
+    // absent alternative as a hard compile error, not a runtime concern.
+    template <typename T, typename... Ts> struct IndexOf;
+
+    template <typename T, typename... Rest> struct IndexOf<T, T, Rest...> {
+        static constexpr let value = std::size_t{0};
+    };
+
+    template <typename T, typename Head, typename... Rest> struct IndexOf<T, Head, Rest...> {
+        static constexpr let value = std::size_t{1} + IndexOf<T, Rest...>::value;
+    };
+
+    template <typename T, typename... Ts>
+    inline constexpr let index_of_v = IndexOf<T, Ts...>::value;
+
+    // A general tagged union over Ts... - correct for any combination of
+    // alternative types, with no niche awareness yet: index_ is a real,
+    // always-present discriminant. Niche-based elimination of that
+    // discriminant, where the specific set of Ts... allows it, is a
+    // separate layer to be added on top of this foundation.
+    template <typename... Ts> class Variant {
+        public:
+        template <typename T> static fn create(T value) noexcept -> Variant {
+            Variant v(index_of_v<T, Ts...>);
+            ::new (static_cast<void*>(&v.storage_)) T(std::move(value));
+            return v;
+        }
+
+        Variant(const Variant&) = delete;
+        fn operator=(const Variant&)->Variant& = delete;
+
+        Variant(Variant&& other) noexcept : index_(other.index_) {
+            self->move_construct_from(other);
+        }
+
+        fn operator=(Variant&& other) noexcept -> Variant& {
+            if (self != &other) {
+                self->destroy();
+                index_ = other.index_;
+                self->move_construct_from(other);
+            }
+            return *self;
+        }
+
+        ~Variant() {
+            self->destroy();
+        }
+
+        fn index() const noexcept -> std::size_t {
+            return self->index_;
+        }
+
+        template <typename T> fn holds() const noexcept -> bool {
+            return self->index_ == index_of_v<T, Ts...>;
+        }
+
+        template <typename T> fn get() & noexcept -> T& {
+            assert(self->template holds<T>());
+            return *std::launder(reinterpret_cast<T*>(&self->storage_));
+        }
+
+        template <typename T> fn get() const& noexcept -> const T& {
+            assert(self->template holds<T>());
+            return *std::launder(reinterpret_cast<const T*>(&self->storage_));
+        }
+
+        private:
+        explicit Variant(std::size_t index) noexcept : index_(index) {
+        }
+
+        template <std::size_t I = 0> fn move_construct_from(Variant& other) noexcept -> void {
+            if constexpr (I < sizeof...(Ts)) {
+                if (self->index_ == I) {
+                    using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+                    ::new (static_cast<void*>(&self->storage_))
+                        T(std::move(*std::launder(reinterpret_cast<T*>(&other.storage_))));
+                } else {
+                    self->template move_construct_from<I + 1>(other);
+                }
+            }
+        }
+
+        template <std::size_t I = 0> fn destroy() noexcept -> void {
+            if constexpr (I < sizeof...(Ts)) {
+                if (self->index_ == I) {
+                    using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+                    std::launder(reinterpret_cast<T*>(&self->storage_))->~T();
+                } else {
+                    self->template destroy<I + 1>();
+                }
+            }
+        }
+
+        static constexpr let storage_size = std::max({sizeof(Ts)...});
+        static constexpr let storage_align = std::max({alignof(Ts)...});
+
+        std::size_t index_;
+        alignas(storage_align) unsigned char storage_[storage_size];
     };
 } // namespace niches
 

@@ -94,6 +94,41 @@ namespace {
         int payload;
     };
 
+    struct Custom {
+        int a;
+        double b;
+    };
+
+    // Explicit copy/move constructors alongside the destructor: without
+    // them a user-declared destructor suppresses the implicit move
+    // constructor, silently falling back to copy construction, which would
+    // make destructor-count assertions below misleading (extra
+    // copy-then-destroy cycles that have nothing to do with Variant's own
+    // correctness).
+    struct TrackInt {
+        int value;
+        explicit TrackInt(int v) : value(v) {
+        }
+        TrackInt(const TrackInt&) = default;
+        TrackInt(TrackInt&&) = default;
+        ~TrackInt() {
+            ++int_destroyed;
+        }
+        static inline int int_destroyed = 0;
+    };
+
+    struct TrackBool {
+        bool value;
+        explicit TrackBool(bool v) : value(v) {
+        }
+        TrackBool(const TrackBool&) = default;
+        TrackBool(TrackBool&&) = default;
+        ~TrackBool() {
+            ++bool_destroyed;
+        }
+        static inline int bool_destroyed = 0;
+    };
+
 } // namespace
 
 // Simulates opting in a type you don't own (can't add a DeriveNiche base
@@ -223,4 +258,56 @@ TEST_CASE("Niche<T> never treats a virtual base as a niche candidate") {
     // comment), so it must never be picked as a candidate. With no other
     // niche-bearing member, this must come back false, not a wrong offset.
     CHECK_FALSE(niches::Niche<VirtualDerivedNoOtherNiche>::has_niche);
+}
+
+TEST_CASE("Variant<Ts...> holds and returns any one of several distinct payload types") {
+    auto v1 = niches::Variant<bool, int, Custom>::create<int>(42);
+    CHECK(v1.holds<int>());
+    CHECK(v1.index() == 1);
+    CHECK(v1.get<int>() == 42);
+
+    auto v2 = niches::Variant<bool, int, Custom>::create<bool>(true);
+    CHECK(v2.holds<bool>());
+    CHECK(v2.index() == 0);
+    CHECK(v2.get<bool>() == true);
+
+    auto v3 = niches::Variant<bool, int, Custom>::create<Custom>(Custom{7, 3.14});
+    CHECK(v3.holds<Custom>());
+    CHECK(v3.index() == 2);
+    CHECK(v3.get<Custom>().a == 7);
+    CHECK(v3.get<Custom>().b == doctest::Approx(3.14));
+}
+
+TEST_CASE("Variant<Ts...> move construction transfers the active alternative") {
+    auto v1 = niches::Variant<bool, int, Custom>::create<Custom>(Custom{7, 3.14});
+    auto v2 = std::move(v1);
+    CHECK(v2.holds<Custom>());
+    CHECK(v2.get<Custom>().a == 7);
+}
+
+TEST_CASE("Variant<Ts...> destroys only its active alternative, exactly once") {
+    using V = niches::Variant<TrackBool, TrackInt>;
+    {
+        auto v = V::create<TrackInt>(TrackInt(42));
+        TrackInt::int_destroyed = 0;
+        TrackBool::bool_destroyed = 0;
+    } // v's own destructor runs here
+    CHECK(TrackInt::int_destroyed == 1);
+    CHECK(TrackBool::bool_destroyed == 0);
+}
+
+TEST_CASE("Variant<Ts...> move-assignment destroys the old alternative, not the new one") {
+    using V = niches::Variant<TrackBool, TrackInt>;
+    auto a = V::create<TrackBool>(TrackBool(true));
+    auto b = V::create<TrackInt>(TrackInt(7));
+    TrackInt::int_destroyed = 0;
+    TrackBool::bool_destroyed = 0;
+
+    a = std::move(b);
+    // Only the old alternative (Bool) is destroyed here; the newly moved-in
+    // Int is still alive in `a`.
+    CHECK(TrackInt::int_destroyed == 0);
+    CHECK(TrackBool::bool_destroyed == 1);
+    CHECK(a.holds<TrackInt>());
+    CHECK(a.get<TrackInt>().value == 7);
 }
