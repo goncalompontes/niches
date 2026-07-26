@@ -172,6 +172,23 @@ namespace {
         char data[8];
     };
 
+    struct BiggerPayload1 {
+        int x, y, z;
+    };
+    struct BiggerPayload2 {
+        char c[3];
+    };
+    struct BiggerNoNiche {
+        int a;
+        double b;
+    };
+    // Unambiguously the largest of this group, so donor selection here
+    // isn't confused by an accidental tie with BiggerNoNiche.
+    struct BiggerWithNiche {
+        double a, b, c;
+        bool flag;
+    };
+
 } // namespace
 
 // Simulates opting in a type you don't own (can't add a DeriveNiche base
@@ -392,4 +409,66 @@ TEST_CASE("VariantLayout correctly refuses a fragmented niche placement") {
 
     using LOk = niches::VariantLayout<FitsExactlyBefore, DonorWithMidNiche>;
     CHECK(LOk::niche_optimizable);
+}
+
+TEST_CASE("VariantLayout only ever searches the largest alternative for a niche") {
+    // bool has a niche, but it's smaller than int, so it's never even
+    // considered as donor - matches rustc's own primary heuristic (confirmed
+    // against its actual source/PRs), not a gap unique to this
+    // implementation. int (the donor) has no niche of its own, so this
+    // correctly refuses, even though *some* alternative here has a niche.
+    using L = niches::VariantLayout<bool, int>;
+    CHECK(L::donor == 1);
+    CHECK_FALSE(L::niche_optimizable);
+}
+
+TEST_CASE("VariantLayout refuses when a niche has enough VALUES but no BYTE SPACE") {
+    // NonZero<int>'s niche field is its entire 4-byte size - there are zero
+    // leftover bytes anywhere in the shared buffer for bool's own separate
+    // payload, even though available()=1 is numerically enough for the one
+    // other alternative. Confirms fits_around_niche is doing real,
+    // necessary work beyond what an available()-only check would catch.
+    using Donor = niches::NonZero<int>;
+    constexpr auto niche = niches::Niche<Donor>::range;
+    CHECK(niche.width == sizeof(Donor));
+    CHECK(niches::available(niche) == 1);
+    CHECK_FALSE(niches::fits_around_niche(sizeof(bool), alignof(bool), niche, sizeof(Donor)));
+
+    using L = niches::VariantLayout<bool, Donor>;
+    CHECK_FALSE(L::niche_optimizable);
+}
+
+TEST_CASE("VariantLayout handles a real 4-way mix of dataful alternatives") {
+    using L = niches::VariantLayout<BiggerPayload1, BiggerPayload2, BiggerNoNiche, BiggerWithNiche>;
+    CHECK(L::donor == 3);
+    CHECK(L::niche_optimizable);
+}
+
+TEST_CASE("Variant<Ts...> nests correctly, but the outer Variant exposes no niche yet") {
+    using Inner = niches::Variant<bool, int>;
+    using Outer = niches::Variant<Inner, BiggerWithNiche>;
+
+    auto v = Outer::create<Inner>(Inner::create<bool>(true));
+    CHECK(v.holds<Inner>());
+    CHECK(v.get<Inner>().holds<bool>());
+    CHECK(v.get<Inner>().get<bool>() == true);
+
+    // Known, currently-unimplemented gap (see the writeup): Niche<Variant<Ts...>>
+    // has no specialization at all yet, so nesting never benefits from a
+    // niche today, regardless of whether VariantLayout says one exists.
+    CHECK_FALSE(niches::Niche<Outer>::has_niche);
+}
+
+TEST_CASE("Variant<Ts...>'s own discriminant is never exposed as a niche, even when tagged") {
+    // index_ is always a full std::size_t, storing only sizeof...(Ts)
+    // distinct small values - a two-alternative Variant<bool, char> wastes
+    // almost all of an 8-byte field's range, and Niche<Variant<...>> is
+    // unconditionally false regardless, since Variant isn't trivially
+    // copyable and has no Niche<> specialization of its own. Known gap:
+    // rustc both shrinks a tagged enum's discriminant to the minimal
+    // fitting integer type AND still tries to find a niche in it.
+    using V = niches::Variant<bool, char>;
+    CHECK(sizeof(V) == 16);
+    CHECK(sizeof(std::size_t) == 8);
+    CHECK_FALSE(niches::Niche<V>::has_niche);
 }
