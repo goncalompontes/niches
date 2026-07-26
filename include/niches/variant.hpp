@@ -43,12 +43,54 @@ namespace niches {
     template <typename T, typename... Ts>
     inline constexpr let index_of_v = IndexOf<T, Ts...>::value;
 
+    // Whether T is (exactly) one of Ts... - used to reject a bad
+    // alternative with a clear, deliberate static_assert instead of
+    // relying on IndexOf's incomplete-type error, which is real but
+    // incidental (a side effect of no partial specialization matching an
+    // empty pack, not something written to produce a good diagnostic).
+    template <typename T, typename... Ts>
+    inline constexpr let is_alternative_v = (std::is_same_v<T, Ts> || ...);
+
+    // Whether every type in Ts... is distinct from every other. Rejecting
+    // duplicates outright (rather than adding index-based accessors the
+    // way std::variant does to disambiguate them) is the right call here:
+    // this library's public API is entirely type-based (create<T>/
+    // holds<T>/get<T>()), so a duplicate type would permanently strand
+    // its second occurrence's index, unreachable through any public
+    // accessor.
+    template <typename... Ts> struct AllDistinct;
+
+    template <> struct AllDistinct<> {
+        static constexpr let value = true;
+    };
+
+    template <typename Head, typename... Rest> struct AllDistinct<Head, Rest...> {
+        static constexpr let value =
+            !(std::is_same_v<Head, Rest> || ...) && AllDistinct<Rest...>::value;
+    };
+
+    template <typename... Ts> inline constexpr let all_distinct_v = AllDistinct<Ts...>::value;
+
+    // How a Ts... entry is actually represented in Variant's shared
+    // storage buffer: unchanged for an object type, but a reference type
+    // has no object representation of its own (can't be placement-new'd,
+    // and sizeof/alignof on a reference type yield the *referent's*
+    // size/alignment per the standard, not a pointer's) - so a reference
+    // alternative is stored as a pointer to its referent instead. Every
+    // sizeof/alignof computation over an alternative type in this file
+    // must go through this, not sizeof(T)/alignof(T) directly, or it
+    // silently computes the wrong donor/storage size for any reference
+    // alternative.
+    template <typename T>
+    using StorageRepresentation =
+        std::conditional_t<std::is_reference_v<T>, std::remove_reference_t<T>*, T>;
+
     // Which of Ts... is the "donor": the largest by sizeof, first one found
     // on a tie - mirroring rustc's own primary heuristic of searching the
     // largest variant's fields for a usable niche, rather than an
     // exhaustive search over every variant.
     template <typename... Ts> constexpr fn donor_index() -> std::size_t {
-        let sizes = std::array{sizeof(Ts)...};
+        let sizes = std::array{sizeof(StorageRepresentation<Ts>)...};
         let best = std::size_t{0};
         for (let i = std::size_t{1}; i < sizeof...(Ts); ++i) {
             if (sizes[i] > sizes[best]) {
@@ -67,8 +109,8 @@ namespace niches {
     // storage itself, just the compile-time decision of whether it's
     // possible.
     template <typename... Ts> struct VariantLayout {
-        static constexpr let storage_size = std::max({sizeof(Ts)...});
-        static constexpr let storage_align = std::max({alignof(Ts)...});
+        static constexpr let storage_size = std::max({sizeof(StorageRepresentation<Ts>)...});
+        static constexpr let storage_align = std::max({alignof(StorageRepresentation<Ts>)...});
         static constexpr let donor = donor_index<Ts...>();
         using Donor = std::tuple_element_t<donor, std::tuple<Ts...>>;
 
@@ -78,7 +120,7 @@ namespace niches {
             } else if constexpr (I == donor) {
                 return all_others_fit<I + 1>(niche);
             } else {
-                using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+                using T = StorageRepresentation<std::tuple_element_t<I, std::tuple<Ts...>>>;
                 return fits_around_niche(sizeof(T), alignof(T), niche, storage_size) &&
                        all_others_fit<I + 1>(niche);
             }
@@ -119,24 +161,75 @@ namespace niches {
     // left as a niche of its own.
     template <typename... Ts> class Variant {
         public:
+        static_assert(all_distinct_v<Ts...>,
+                      "Variant<Ts...> requires all alternative types to be distinct");
+        static_assert(!(std::is_void_v<Ts> || ...), "Variant<Ts...> alternatives cannot be void");
+
         using Discriminant = DiscriminantType<sizeof...(Ts)>;
         using Layout = VariantLayout<Ts...>;
         static constexpr let is_niche_optimized = Layout::niche_optimizable;
 
-        template <typename T> static fn create(T value) noexcept -> Variant {
+        // Constructs T in place from Args..., forwarded directly into its
+        // final storage - a strict superset of the old single-value-by-
+        // copy shape: it still works for a plain value (Args... = {T}, or
+        // a convertible single argument), but also supports genuine
+        // in-place/multi-argument construction, with no intermediate
+        // temporary. T(std::forward<Args>(args)...) is parenthesized
+        // direct-initialization, which works uniformly for both
+        // constructor-having types and plain aggregates only because of
+        // C++20's parenthesized-aggregate-initialization - don't "fix"
+        // this to brace-init, that silently changes narrowing and
+        // evaluation-order behavior.
+        //
+        // noexcept covers both constructing T AND the implicit move of
+        // the whole Variant out of this function via `return v;` - NRVO
+        // is never guaranteed by the standard, so if the compiler doesn't
+        // elide it, Variant's own move constructor genuinely runs and
+        // could throw if some OTHER Ts... has a throwing move, even when
+        // T itself constructs without throwing.
+        template <typename T, typename... Args>
+            requires(!std::is_reference_v<T>)
+        static fn create(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...> &&
+                                                  (std::is_nothrow_move_constructible_v<Ts> && ...))
+            -> Variant {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
             Variant v;
-            v.template construct<T>(std::move(value));
+            v.template construct<T>(std::forward<Args>(args)...);
+            return v;
+        }
+
+        // A reference-typed alternative can't be constructed the same
+        // way - references aren't objects, so there's no T to placement-
+        // new; this stores a pointer to the referent instead (see
+        // construct() below). Takes T literally rather than a separately-
+        // deduced forwarding reference: with a forwarding reference, the
+        // deduced argument type is independent of the explicitly-given T,
+        // so e.g. create<int&&>(some_named_lvalue) would silently deduce
+        // around the mismatch and compile when it should be rejected.
+        // Typing the parameter as the literal T closes that for free via
+        // ordinary reference-binding rules - confirmed empirically during
+        // development that both directions of mismatch (lvalue where T
+        // requires &&, rvalue where T requires &) are correctly rejected
+        // this way.
+        template <typename T>
+            requires std::is_reference_v<T>
+        static fn create(T referent) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
+            -> Variant {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            Variant v;
+            v.template construct<T>(std::forward<T>(referent));
             return v;
         }
 
         Variant(const Variant&) = delete;
         fn operator=(const Variant&)->Variant& = delete;
 
-        Variant(Variant&& other) noexcept {
+        Variant(Variant&& other) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...)) {
             self->move_construct_from(other);
         }
 
-        fn operator=(Variant&& other) noexcept -> Variant& {
+        fn operator=(Variant&& other) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
+            ->Variant& {
             if (self != &other) {
                 self->destroy();
                 self->move_construct_from(other);
@@ -163,19 +256,48 @@ namespace niches {
         }
 
         template <typename T> fn holds() const noexcept -> bool {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
             return self->active_index() == index_of_v<T, Ts...>;
         }
 
+        // For a reference-typed T, the stored payload is a pointer to the
+        // referent (see construct()); dereferencing it twice recovers the
+        // referent. The return type needs no special handling for this
+        // case: T& with T = U& collapses to U& via ordinary reference-
+        // collapsing rules, matching what the reference branch below
+        // actually produces.
         template <typename T> fn get() & noexcept -> T& {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
             assert(self->template holds<T>());
             constexpr let offset = payload_offset<index_of_v<T, Ts...>>();
-            return *std::launder(reinterpret_cast<T*>(&self->storage_[offset]));
+            if constexpr (std::is_reference_v<T>) {
+                using Referent = std::remove_reference_t<T>;
+                return **std::launder(reinterpret_cast<Referent**>(&self->storage_[offset]));
+            } else {
+                return *std::launder(reinterpret_cast<T*>(&self->storage_[offset]));
+            }
         }
 
+        // const-qualification is irrelevant for a reference-typed T
+        // specifically: const T& with T = U& also collapses to plain U&
+        // (top-level const on an already-reference type is discarded, not
+        // combined into "reference to const"), so this overload returns
+        // the exact same type as the non-const one above for reference
+        // alternatives - calling get<U&>() on a const Variant still hands
+        // back a fully mutable U&, same as the non-const overload would.
+        // That's standard, correct C++ (references don't inherit const
+        // from their enclosing object the way pointers/values do), not a
+        // bug here.
         template <typename T> fn get() const& noexcept -> const T& {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
             assert(self->template holds<T>());
             constexpr let offset = payload_offset<index_of_v<T, Ts...>>();
-            return *std::launder(reinterpret_cast<const T*>(&self->storage_[offset]));
+            if constexpr (std::is_reference_v<T>) {
+                using Referent = std::remove_reference_t<T>;
+                return **std::launder(reinterpret_cast<Referent* const*>(&self->storage_[offset]));
+            } else {
+                return *std::launder(reinterpret_cast<const T*>(&self->storage_[offset]));
+            }
         }
 
         private:
@@ -221,12 +343,14 @@ namespace niches {
         // for the donor itself (it *is* the niche-optimized layout's
         // baseline representation); for any other alternative under
         // niche-optimized storage, wherever fits_around_niche found room
-        // for it.
+        // for it. Uses StorageRepresentation throughout, not sizeof(T)/
+        // alignof(T) directly, so a reference alternative is sized/
+        // aligned as the pointer it's actually stored as.
         template <std::size_t I> static constexpr fn payload_offset() -> std::size_t {
             if constexpr (!is_niche_optimized || I == Layout::donor) {
                 return 0;
             } else {
-                using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+                using T = StorageRepresentation<std::tuple_element_t<I, std::tuple<Ts...>>>;
                 constexpr let niche = Niche<typename Layout::Donor>::range;
                 if constexpr (sizeof(T) <= niche.offset) {
                     return 0;
@@ -237,10 +361,8 @@ namespace niches {
         }
 
         // Marks alternative I as the active one, without touching any
-        // payload bytes - split out from construct<T> below so
-        // move_construct_at can move a payload directly in place (no
-        // intermediate by-value parameter, and so no extra move/destroy
-        // of a temporary) while still sharing this exact tagging logic.
+        // payload bytes - shared by both construct<T> overloads below,
+        // called once per construction regardless of which one runs.
         template <std::size_t I> fn mark_active() noexcept -> void {
             if constexpr (!is_niche_optimized) {
                 self->index_ = static_cast<Discriminant>(I);
@@ -251,11 +373,30 @@ namespace niches {
             }
         }
 
-        template <typename T> fn construct(T value) noexcept -> void {
+        template <typename T, typename... Args>
+            requires(!std::is_reference_v<T>)
+        fn construct(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) -> void {
             constexpr let i = index_of_v<T, Ts...>;
             self->template mark_active<i>();
             constexpr let offset = payload_offset<i>();
-            ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(value));
+            ::new (static_cast<void*>(&self->storage_[offset])) T(std::forward<Args>(args)...);
+        }
+
+        // Stores a pointer to the referent instead of placement-newing T -
+        // references aren't objects, so there's nothing to placement-new
+        // or, later, destroy. Referent* is an ordinary object type
+        // (pointers are objects even though references aren't), so
+        // placement-new works normally on it. Takes T literally, same
+        // reasoning as the create() overload above.
+        template <typename T>
+            requires std::is_reference_v<T>
+        fn construct(T referent) noexcept -> void {
+            using Referent = std::remove_reference_t<T>;
+            constexpr let i = index_of_v<T, Ts...>;
+            self->template mark_active<i>();
+            constexpr let offset = payload_offset<i>();
+            Referent* ptr = &referent;
+            ::new (static_cast<void*>(&self->storage_[offset])) Referent*(ptr);
         }
 
         // Which alternative is active right now. For the tagged layout
@@ -298,15 +439,29 @@ namespace niches {
             self->template move_construct_at<0>(other, other.active_index());
         }
 
+        // Routes through construct<T> rather than placement-newing
+        // directly (as this used to, before construct<T> took Args...
+        // instead of a single by-value T): a forwarding-reference
+        // parameter has no intermediate by-value temporary the way the
+        // old single-T-by-value construct<T> did, so this doesn't
+        // reintroduce the spurious extra move+destroy bug that originally
+        // motivated splitting mark_active out on its own - verified via a
+        // destructor-counting regression test before relying on it.
         template <std::size_t I = 0>
         fn move_construct_at(Variant& other, std::size_t active) noexcept -> void {
             if constexpr (I < sizeof...(Ts)) {
                 if (active == I) {
                     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
-                    self->template mark_active<I>();
                     constexpr let offset = payload_offset<I>();
-                    ::new (static_cast<void*>(&self->storage_[offset]))
-                        T(std::move(*std::launder(reinterpret_cast<T*>(&other.storage_[offset]))));
+                    if constexpr (std::is_reference_v<T>) {
+                        using Referent = std::remove_reference_t<T>;
+                        Referent* ptr =
+                            *std::launder(reinterpret_cast<Referent**>(&other.storage_[offset]));
+                        self->template construct<T>(static_cast<T>(*ptr));
+                    } else {
+                        self->template construct<T>(std::move(
+                            *std::launder(reinterpret_cast<T*>(&other.storage_[offset]))));
+                    }
                 } else {
                     self->template move_construct_at<I + 1>(other, active);
                 }
@@ -317,19 +472,25 @@ namespace niches {
             self->template destroy_at<0>(self->active_index());
         }
 
+        // A reference alternative has nothing to destroy - references
+        // have no destructor, and the pointer bytes stored for one don't
+        // own the referent.
         template <std::size_t I = 0> fn destroy_at(std::size_t active) noexcept -> void {
             if constexpr (I < sizeof...(Ts)) {
                 if (active == I) {
                     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
-                    std::launder(reinterpret_cast<T*>(&self->storage_[payload_offset<I>()]))->~T();
+                    if constexpr (!std::is_reference_v<T>) {
+                        std::launder(reinterpret_cast<T*>(&self->storage_[payload_offset<I>()]))
+                            ->~T();
+                    }
                 } else {
                     self->template destroy_at<I + 1>(active);
                 }
             }
         }
 
-        static constexpr let storage_size = std::max({sizeof(Ts)...});
-        static constexpr let storage_align = std::max({alignof(Ts)...});
+        static constexpr let storage_size = std::max({sizeof(StorageRepresentation<Ts>)...});
+        static constexpr let storage_align = std::max({alignof(StorageRepresentation<Ts>)...});
         using DiscriminantStorage = std::conditional_t<is_niche_optimized, Unit, Discriminant>;
 
         [[no_unique_address]] DiscriminantStorage index_;

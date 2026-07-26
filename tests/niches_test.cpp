@@ -901,3 +901,152 @@ TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() corr
     CHECK(TrackInt::int_destroyed == 1);
     CHECK(TrackBool::bool_destroyed == 0);
 }
+
+TEST_CASE("is_alternative_v/all_distinct_v report correctly - no compile-time infrastructure "
+          "exists to test the static_asserts that gate on them directly, so this checks the "
+          "underlying boolean traits instead") {
+    static_assert(niches::is_alternative_v<int, int, bool>);
+    static_assert(!niches::is_alternative_v<double, int, bool>);
+    static_assert(niches::all_distinct_v<int, bool, double>);
+    static_assert(!niches::all_distinct_v<int, bool, int>);
+    static_assert(niches::all_distinct_v<>);
+    CHECK(true);
+}
+
+TEST_CASE("Variant<Ts...>::create<T> constructs in place from arbitrary constructor arguments") {
+    struct Point {
+        int x, y;
+        Point(int x_, int y_) : x(x_), y(y_) {
+        }
+    };
+    using V = niches::Variant<Point, bool>;
+    auto v = V::create<Point>(3, 4);
+    CHECK(v.holds<Point>());
+    CHECK(v.get<Point>().x == 3);
+    CHECK(v.get<Point>().y == 4);
+}
+
+TEST_CASE("Variant<Ts...>::create<T> supports a move-only alternative via forwarding, no copy") {
+    struct MoveOnly {
+        int value;
+        explicit MoveOnly(int v) : value(v) {
+        }
+        MoveOnly(const MoveOnly&) = delete;
+        MoveOnly(MoveOnly&&) = default;
+    };
+    using V = niches::Variant<MoveOnly, bool>;
+    auto v = V::create<MoveOnly>(7);
+    CHECK(v.get<MoveOnly>().value == 7);
+    auto moved = std::move(v);
+    CHECK(moved.get<MoveOnly>().value == 7);
+}
+
+TEST_CASE("Variant<Ts...>::create noexcept honestly reflects both T's own construction and "
+          "Variant's own move constructor, not just T's construction") {
+    // Found during development: create<T>() returns Variant by value, and
+    // NRVO is never guaranteed by the standard - if the compiler doesn't
+    // elide it, Variant's own move constructor genuinely runs and could
+    // throw if some OTHER Ts... has a throwing move, even when T itself
+    // constructs without throwing. A first version of this noexcept spec
+    // only checked T's own constructibility and was wrong.
+    struct ThrowingMove {
+        ThrowingMove() = default;
+        ThrowingMove(ThrowingMove&&) noexcept(false) {
+        }
+    };
+    struct NothrowMove {
+        NothrowMove() = default;
+        NothrowMove(NothrowMove&&) noexcept {
+        }
+    };
+    static_assert(!std::is_nothrow_move_constructible_v<niches::Variant<ThrowingMove, int>>);
+    static_assert(std::is_nothrow_move_constructible_v<niches::Variant<NothrowMove, int>>);
+    static_assert(!noexcept(niches::Variant<ThrowingMove, int>::create<ThrowingMove>()));
+    static_assert(noexcept(niches::Variant<NothrowMove, int>::create<NothrowMove>()));
+    CHECK(true);
+}
+
+TEST_CASE("Variant<Ts...> holds a T& alternative, preserving referent identity through get() and "
+          "move") {
+    using V = niches::Variant<int&, double>;
+    int x = 99;
+    auto v = V::create<int&>(x);
+    CHECK(v.holds<int&>());
+    CHECK(&v.get<int&>() == &x);
+
+    v.get<int&>() = 100;
+    CHECK(x == 100); // confirms it's a genuine reference, not a copy
+
+    auto moved = std::move(v);
+    CHECK(&moved.get<int&>() == &x);
+
+    const auto& cmoved = moved;
+    CHECK(&cmoved.get<int&>() == &x);
+}
+
+TEST_CASE("Variant<Ts...> holds a T&& alternative via the safe pattern (bind to a named local, "
+          "then pass that)") {
+    using V = niches::Variant<int&&, double>;
+    int y = 5;
+    auto v = V::create<int&&>(std::move(y));
+    CHECK(v.holds<int&&>());
+    CHECK(&v.get<int&&>() == &y);
+}
+
+TEST_CASE("Variant<Ts...> destroying a reference alternative is a correct no-op - the referent "
+          "is untouched") {
+    using V = niches::Variant<int&, bool>;
+    int w = 1;
+    {
+        auto v = V::create<int&>(w);
+        (void)v;
+    } // v destroyed here - must not touch w at all
+    CHECK(w == 1);
+}
+
+TEST_CASE("Variant<Ts...> places a reference alternative as a non-donor sibling around a real "
+          "donor niche, with zero storage overhead") {
+    // BigWithNiche (24 bytes, niche at offset 16 via reflection-derived
+    // struct niche) is unambiguously the largest, so it's the donor;
+    // int& (stored as an 8-byte pointer via StorageRepresentation) fits
+    // entirely before the niche field.
+    using V = niches::Variant<BigWithNiche, int&>;
+    static_assert(!std::is_reference_v<V::Layout::Donor>);
+    CHECK(V::is_niche_optimized);
+    CHECK(sizeof(V) == sizeof(BigWithNiche));
+
+    int z = 3;
+    auto v = V::create<int&>(z);
+    CHECK(v.holds<int&>());
+    CHECK(&v.get<int&>() == &z);
+
+    auto v2 = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    CHECK(v2.holds<BigWithNiche>());
+    CHECK(v2.get<BigWithNiche>().flag == true);
+}
+
+TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args...-forwarding "
+          "construct<T> introduces no extra destructor calls") {
+    // Regression test for the mark_active/construct simplification: since
+    // construct<T> now takes Args... (forwarding references) instead of a
+    // single by-value T, routing move_construct_at through it directly
+    // must not reintroduce the spurious extra move+destroy bug a by-value
+    // parameter caused previously.
+    using V = niches::Variant<TrackInt, TrackBool>;
+    {
+        auto a = V::create<TrackInt>(1);
+        auto b = V::create<TrackBool>(true);
+        TrackInt::int_destroyed = 0;
+        TrackBool::bool_destroyed = 0;
+
+        auto c = std::move(a);
+        CHECK(TrackInt::int_destroyed == 0);
+        CHECK(c.get<TrackInt>().value == 1);
+
+        auto d = V::create<TrackBool>(false);
+        d = std::move(c);
+        CHECK(TrackInt::int_destroyed == 0);
+        CHECK(TrackBool::bool_destroyed == 1); // d's old TrackBool(false), destroyed exactly once
+        CHECK(d.get<TrackInt>().value == 1);
+    }
+}
