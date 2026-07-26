@@ -1,7 +1,10 @@
 #include <doctest/doctest.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include "niches/niches.hpp"
 
@@ -227,6 +230,230 @@ namespace niches {
         static constexpr bool value = true;
     };
 } // namespace niches
+
+// A lighter-weight fuzz-style sweep: rather than a handful of
+// hand-picked type combinations, build a small but deliberately diverse
+// pool of "probe" types (varying size, alignment, niche presence,
+// niche position, niche width, and nesting) and mechanically exercise
+// every pairwise Variant<A, B> combination from it, plus a curated set
+// of 3-way and 4-way ones. This is driven entirely by template
+// metaprogramming - no actual randomness - but serves the same purpose:
+// catching a wrong assumption that only shows up for *some* shape of
+// donor/niche/alternative, not the few shapes the hand-written tests
+// above happen to already cover.
+namespace fuzz_probes {
+    // Every probe type here exposes:
+    //   - static Self make(std::int64_t tag) - builds a distinguishable
+    //     instance
+    //   - .tag - read back to confirm the right value survived
+    // regardless of the type's own size/alignment/niche shape, so one
+    // generic harness can drive any combination of them uniformly.
+
+    struct Tiny {
+        std::uint8_t tag;
+        static Tiny make(std::int64_t t) {
+            return {static_cast<std::uint8_t>(t)};
+        }
+    };
+
+    struct SmallNoNiche {
+        std::int32_t tag;
+        static SmallNoNiche make(std::int64_t t) {
+            return {static_cast<std::int32_t>(t)};
+        }
+    };
+
+    struct MediumNoNiche {
+        std::int32_t tag;
+        std::uint8_t filler[8]{};
+        static MediumNoNiche make(std::int64_t t) {
+            return {static_cast<std::int32_t>(t), {}};
+        }
+    };
+
+    struct LargeNoNiche {
+        std::int64_t tag;
+        std::uint8_t filler[24]{};
+        static LargeNoNiche make(std::int64_t t) {
+            return {t, {}};
+        }
+    };
+
+    // Niche at offset 0 - nothing can ever fit *before* it, only after.
+    struct NicheAtFront {
+        bool flag = true;
+        std::int32_t tag;
+        static NicheAtFront make(std::int64_t t) {
+            return {true, static_cast<std::int32_t>(t)};
+        }
+    };
+
+    // Niche at the very end - plenty of room before it, none after.
+    struct NicheAtEnd {
+        std::int32_t tag;
+        bool flag = true;
+        static NicheAtEnd make(std::int64_t t) {
+            return {static_cast<std::int32_t>(t), true};
+        }
+    };
+
+    // Niche sandwiched with room on both sides.
+    struct NicheInMiddle {
+        std::int32_t tag;
+        bool flag = true;
+        std::uint8_t filler[11]{};
+        static NicheInMiddle make(std::int64_t t) {
+            return {static_cast<std::int32_t>(t), true, {}};
+        }
+    };
+
+    // A 4-byte-wide niche field (NonZero<int32_t>) rather than the
+    // 1-byte bool-derived niches every other probe above uses.
+    struct MultiByteNiche32 {
+        niches::NonZero<std::int32_t> nz;
+        std::int64_t tag;
+        static MultiByteNiche32 make(std::int64_t t) {
+            return {niches::NonZero<std::int32_t>::create(1), t};
+        }
+    };
+
+    // A 2-byte-wide niche field, for yet another distinct width.
+    struct MultiByteNiche16 {
+        niches::NonZero<std::int16_t> nz;
+        std::int64_t tag;
+        static MultiByteNiche16 make(std::int64_t t) {
+            return {niches::NonZero<std::int16_t>::create(1), t};
+        }
+    };
+
+    // A niche reached through a nested Variant that itself stays
+    // tagged (bool/int has no niche-optimizable donor) - its niche
+    // comes from Gap 2's shrunk-discriminant mechanism, propagated
+    // through struct-member derivation like any other leaf niche.
+    struct NestedVariantNiche : niches::DeriveNiche {
+        niches::Variant<bool, int> inner;
+        std::int64_t tag;
+        static NestedVariantNiche make(std::int64_t t) {
+            return {{}, niches::Variant<bool, int>::create<bool>(true), t};
+        }
+    };
+
+    // A niche reached through a nested Variant that *is*
+    // niche-optimized (NicheAtEnd is the donor here), so the outer
+    // struct's derived niche is the donor's own niche extended by one
+    // consumed sentinel, not a synthesized discriminant.
+    struct NestedNicheOptimizedVariant : niches::DeriveNiche {
+        niches::Variant<NicheAtEnd, SmallNoNiche> inner;
+        std::int64_t tag;
+        static NestedNicheOptimizedVariant make(std::int64_t t) {
+            return {
+                {},
+                niches::Variant<NicheAtEnd, SmallNoNiche>::create<SmallNoNiche>(SmallNoNiche{7}),
+                t};
+        }
+    };
+
+    template <typename V, typename Active> void exercise_one(std::int64_t tag) {
+        auto v = V::template create<Active>(Active::make(tag));
+        CHECK(v.template holds<Active>());
+        using TagType = decltype(std::declval<Active>().tag);
+        CHECK(v.template get<Active>().tag == static_cast<TagType>(tag));
+
+        auto moved = std::move(v);
+        CHECK(moved.template holds<Active>());
+        CHECK(moved.template get<Active>().tag == static_cast<TagType>(tag));
+    }
+
+    template <typename V, typename From, typename To> void check_move_assign_pair() {
+        if constexpr (!std::is_same_v<From, To>) {
+            auto a = V::template create<From>(From::make(1));
+            auto b = V::template create<To>(To::make(2));
+            a = std::move(b);
+            CHECK(a.template holds<To>());
+            using TagType = decltype(std::declval<To>().tag);
+            CHECK(a.template get<To>().tag == static_cast<TagType>(2));
+        }
+    }
+
+    template <typename V, typename From, typename... Ts> void check_move_assign_from() {
+        (check_move_assign_pair<V, From, Ts>(), ...);
+    }
+
+    // Exercises every alternative of Variant<Ts...> as the active one
+    // (construct/holds/get/move-construct), then every ordered pair of
+    // (from, to) alternatives via move-assignment - so both what a
+    // freshly-constructed Variant reports and what happens when it
+    // transitions between every pair of alternatives gets checked, for
+    // whatever combination of Ts... the caller instantiates this with.
+    template <typename... Ts> void check_variant_combination() {
+        using V = niches::Variant<Ts...>;
+
+        // Real storage must actually match what VariantLayout decided:
+        // no separate discriminant at all when niche-optimized (so
+        // sizeof is exactly the donor's storage, alignment padding
+        // aside), otherwise at least big enough for the largest
+        // alternative regardless of how the tag ends up laid out.
+        if constexpr (V::is_niche_optimized) {
+            CHECK(sizeof(V) == niches::align_up(V::Layout::storage_size, V::Layout::storage_align));
+        } else {
+            CHECK(sizeof(V) >= V::Layout::storage_size);
+        }
+
+        std::int64_t counter = 0;
+        (exercise_one<V, Ts>(counter++), ...);
+        (check_move_assign_from<V, Ts, Ts...>(), ...);
+    }
+
+    using Pool = std::tuple<Tiny,
+                            SmallNoNiche,
+                            MediumNoNiche,
+                            LargeNoNiche,
+                            NicheAtFront,
+                            NicheAtEnd,
+                            NicheInMiddle,
+                            MultiByteNiche32,
+                            MultiByteNiche16,
+                            NestedVariantNiche,
+                            NestedNicheOptimizedVariant>;
+    inline constexpr std::size_t pool_size = std::tuple_size_v<Pool>;
+
+    template <std::size_t I, std::size_t J> void check_pair_ij() {
+        if constexpr (I < J) {
+            check_variant_combination<std::tuple_element_t<I, Pool>,
+                                      std::tuple_element_t<J, Pool>>();
+        }
+    }
+
+    template <std::size_t I, std::size_t... Js> void check_row(std::index_sequence<Js...>) {
+        (check_pair_ij<I, Js>(), ...);
+    }
+
+    template <std::size_t... Is> void check_all_pairs(std::index_sequence<Is...>) {
+        (check_row<Is>(std::make_index_sequence<pool_size>{}), ...);
+    }
+} // namespace fuzz_probes
+
+TEST_CASE("Variant<Ts...> fuzz sweep: every pairwise combination from a diverse probe pool "
+          "round-trips correctly") {
+    // All C(11, 2) = 55 distinct pairs, covering every combination of
+    // donor-vs-non-donor role, niche-optimized-vs-tagged fallback, and
+    // niche position/width the pool can produce.
+    fuzz_probes::check_all_pairs(std::make_index_sequence<fuzz_probes::pool_size>{});
+}
+
+TEST_CASE("Variant<Ts...> fuzz sweep: curated 3-way and 4-way combinations round-trip correctly") {
+    using namespace fuzz_probes;
+    check_variant_combination<Tiny, NicheAtFront, MultiByteNiche32>();
+    check_variant_combination<SmallNoNiche, NicheAtEnd, NicheInMiddle>();
+    check_variant_combination<LargeNoNiche, NestedVariantNiche, MultiByteNiche16>();
+    check_variant_combination<NicheAtFront, NicheAtEnd, NestedNicheOptimizedVariant>();
+    check_variant_combination<Tiny, SmallNoNiche, MediumNoNiche, LargeNoNiche>();
+    check_variant_combination<NicheAtFront, NicheAtEnd, NicheInMiddle, MultiByteNiche32>();
+    check_variant_combination<Tiny,
+                              MultiByteNiche32,
+                              NestedVariantNiche,
+                              NestedNicheOptimizedVariant>();
+}
 
 TEST_CASE("Niche<T> reports no niche by default") {
     CHECK_FALSE(niches::Niche<int>::has_niche);
