@@ -189,6 +189,35 @@ namespace {
         bool flag;
     };
 
+    // A single-alternative Variant: donor_index<T>() trivially picks the
+    // only alternative, with nothing else to reserve a sentinel for.
+    struct SoloAlt {
+        int x;
+        bool flag;
+    };
+
+    // flag sits at offset 0 here (nothing precedes it), so nothing can
+    // ever fit *before* the niche - only the "place it after" branch of
+    // fits_around_niche/payload_offset can apply to any sibling.
+    struct NicheAtStart {
+        bool flag;
+        double payload;
+    };
+    struct AfterAlt {
+        char c[10];
+    };
+
+    // A donor whose niche field is wider than one byte (NonZero<int16_t>
+    // is 2 bytes), embedded in a struct big enough to leave room for a
+    // sibling around it - exercises multi-byte niche tag read/write.
+    struct WithNonZero16 {
+        niches::NonZero<std::int16_t> nz;
+        char pad[6];
+    };
+    struct SixByteAlt {
+        char c[6];
+    };
+
 } // namespace
 
 // Simulates opting in a type you don't own (can't add a DeriveNiche base
@@ -444,8 +473,7 @@ TEST_CASE("VariantLayout handles a real 4-way mix of dataful alternatives") {
     CHECK(L::niche_optimizable);
 }
 
-TEST_CASE("Variant<Ts...> nests correctly, and the outer Variant now exposes its own discriminant "
-          "as a niche") {
+TEST_CASE("Variant<Ts...> nests correctly, and the outer Variant is itself niche-optimized") {
     using Inner = niches::Variant<bool, int>;
     using Outer = niches::Variant<Inner, BiggerWithNiche>;
 
@@ -454,14 +482,160 @@ TEST_CASE("Variant<Ts...> nests correctly, and the outer Variant now exposes its
     CHECK(v.get<Inner>().holds<bool>());
     CHECK(v.get<Inner>().get<bool>() == true);
 
-    // Niche<Variant<Ts...>> now exists: Outer has 2 alternatives, so its
-    // shrunk discriminant is a std::uint8_t holding only {0, 1} - every
-    // other pattern that byte can take is a real, unused niche.
+    // BiggerWithNiche (32 bytes) is the larger alternative and has a real
+    // niche (its own bool flag at offset 24); Inner (8 bytes) fits before
+    // it, so Outer drops its discriminant entirely and reuses that same
+    // niche field - one reserved sentinel for Inner, leaving Outer's own
+    // niche as BiggerWithNiche's original [0, 1] extended by that one
+    // consumed sentinel to [0, 2].
+    CHECK(Outer::is_niche_optimized);
+    CHECK(sizeof(Outer) == sizeof(BiggerWithNiche));
+    CHECK(niches::Niche<Outer>::has_niche);
+    CHECK(niches::Niche<Outer>::range.offset == offsetof(BiggerWithNiche, flag));
+    CHECK(niches::Niche<Outer>::range.width == sizeof(bool));
+    CHECK(niches::Niche<Outer>::range.valid_start == 0);
+    CHECK(niches::Niche<Outer>::range.valid_end == 2);
+}
+
+TEST_CASE("Variant<Ts...> nests correctly even when the outer stays tagged, still gaining a niche "
+          "from its own shrunk discriminant") {
+    // Inner (8 bytes) ties NoNicheAtAll (8 bytes) for donor, so Inner wins
+    // on the first-found rule; Inner does carry a niche (its own shrunk
+    // discriminant, from the previous test group), but that niche's
+    // 1-byte field leaves no room for an 8-byte sibling anywhere in an
+    // 8-byte total storage, so VariantLayout correctly refuses to drop
+    // the discriminant here. Outer stays tagged - but that discriminant
+    // is itself shrunk and exposed as a niche, so nesting still isn't a
+    // dead end even in the case that can't go further.
+    using Inner = niches::Variant<bool, int>;
+    using Outer = niches::Variant<Inner, NoNicheAtAll>;
+
+    auto v = Outer::create<NoNicheAtAll>(NoNicheAtAll{1, 2});
+    CHECK(v.holds<NoNicheAtAll>());
+    CHECK(v.get<NoNicheAtAll>().x == 1);
+    CHECK(v.get<NoNicheAtAll>().y == 2);
+
+    CHECK_FALSE(Outer::is_niche_optimized);
     CHECK(niches::Niche<Outer>::has_niche);
     CHECK(niches::Niche<Outer>::range.offset == Outer::discriminant_offset());
-    CHECK(niches::Niche<Outer>::range.width == sizeof(Outer::Discriminant));
     CHECK(niches::Niche<Outer>::range.valid_start == 0);
     CHECK(niches::Niche<Outer>::range.valid_end == 1);
+}
+
+TEST_CASE("Variant<Ts...> dispatches correctly across a donor plus three distinct non-donor "
+          "alternatives") {
+    // Same 4-way mix VariantLayout's own test already proved optimizable;
+    // this exercises that decision actually being consumed by real
+    // storage - each of the three non-donor alternatives gets its own
+    // distinct reserved sentinel, and construct/get/holds/index must
+    // dispatch every one of them correctly, not just the first.
+    using V = niches::Variant<BiggerPayload1, BiggerPayload2, BiggerNoNiche, BiggerWithNiche>;
+    CHECK(V::is_niche_optimized);
+    CHECK(sizeof(V) == sizeof(BiggerWithNiche));
+
+    auto v0 = V::create<BiggerPayload1>(BiggerPayload1{1, 2, 3});
+    CHECK(v0.holds<BiggerPayload1>());
+    CHECK(v0.get<BiggerPayload1>().y == 2);
+    CHECK(v0.index() == 0);
+
+    auto v1 = V::create<BiggerPayload2>(BiggerPayload2{{'a', 'b', 'c'}});
+    CHECK(v1.holds<BiggerPayload2>());
+    CHECK(v1.get<BiggerPayload2>().c[1] == 'b');
+    CHECK(v1.index() == 1);
+
+    auto v2 = V::create<BiggerNoNiche>(BiggerNoNiche{9, 2.5});
+    CHECK(v2.holds<BiggerNoNiche>());
+    CHECK(v2.get<BiggerNoNiche>().b == doctest::Approx(2.5));
+    CHECK(v2.index() == 2);
+
+    auto v3 = V::create<BiggerWithNiche>(BiggerWithNiche{1, 2, 3, true});
+    CHECK(v3.holds<BiggerWithNiche>());
+    CHECK(v3.get<BiggerWithNiche>().flag == true);
+    CHECK(v3.index() == 3);
+}
+
+TEST_CASE("Variant<Ts...> move-assignment through niche-optimized storage destroys the old "
+          "alternative, not the newly moved-in one") {
+    // Direct regression test for a real bug caught while building this:
+    // move-assignment originally routed the moved-from payload through
+    // construct<T>(T value), whose by-value parameter is itself
+    // move-constructed from the source and then destroyed when construct
+    // returns - an extra, spurious destructor call on top of the one
+    // legitimate destruction of the *old* alternative. Fixed by having
+    // move-assignment placement-new directly from the source into the
+    // destination, sharing only the tag-marking logic with construct<T>.
+    using V = niches::Variant<BigWithNiche, TrackInt>;
+    CHECK(V::is_niche_optimized);
+
+    auto a = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    auto b = V::create<TrackInt>(TrackInt(7));
+    TrackInt::int_destroyed = 0;
+
+    a = std::move(b);
+    CHECK(TrackInt::int_destroyed == 0);
+    CHECK(a.holds<TrackInt>());
+    CHECK(a.get<TrackInt>().value == 7);
+}
+
+TEST_CASE("Variant<T> with a single alternative reduces to exactly that alternative's own niche") {
+    using V = niches::Variant<SoloAlt>;
+    CHECK(V::is_niche_optimized);
+    CHECK(sizeof(V) == sizeof(SoloAlt));
+
+    auto v = V::create<SoloAlt>(SoloAlt{42, true});
+    CHECK(v.holds<SoloAlt>());
+    CHECK(v.get<SoloAlt>().x == 42);
+    CHECK(v.index() == 0);
+
+    CHECK(niches::Niche<V>::has_niche);
+    CHECK(niches::Niche<V>::range.offset == offsetof(SoloAlt, flag));
+    CHECK(niches::Niche<V>::range.valid_start == 0);
+    CHECK(niches::Niche<V>::range.valid_end == 1);
+}
+
+TEST_CASE("Variant<Ts...> const get<T>() returns the active alternative") {
+    using V = niches::Variant<int, bool>;
+    const V v = V::create<int>(99);
+    CHECK(v.holds<int>());
+    CHECK(v.get<int>() == 99);
+}
+
+TEST_CASE("Variant<Ts...> places a non-donor alternative after the niche field when nothing fits "
+          "before it") {
+    // NicheAtStart's niche sits at offset 0, so no sibling can ever fit
+    // *before* it (that would need a negative size) - the only viable
+    // placement is fits_around_niche's "after" branch, otherwise
+    // untested by any other case in this file.
+    using V = niches::Variant<NicheAtStart, AfterAlt>;
+    CHECK(V::is_niche_optimized);
+
+    auto v1 = V::create<AfterAlt>(AfterAlt{{'x', 'y', 'z', '1', '2', '3', '4', '5', '6', '7'}});
+    CHECK(v1.holds<AfterAlt>());
+    CHECK(v1.get<AfterAlt>().c[3] == '1');
+    CHECK(v1.get<AfterAlt>().c[9] == '7');
+
+    auto v2 = V::create<NicheAtStart>(NicheAtStart{false, 3.25});
+    CHECK(v2.holds<NicheAtStart>());
+    CHECK(v2.get<NicheAtStart>().payload == doctest::Approx(3.25));
+}
+
+TEST_CASE("Variant<Ts...> reads and writes a multi-byte niche tag correctly") {
+    // Every other niche-optimized test here happens to use a 1-byte
+    // (bool-derived) donor niche - WithNonZero16's niche is 2 bytes wide
+    // (NonZero<std::int16_t>), exercising read_bytes/write_bytes beyond a
+    // single byte.
+    using V = niches::Variant<WithNonZero16, SixByteAlt>;
+    CHECK(V::is_niche_optimized);
+
+    auto v1 = V::create<WithNonZero16>(
+        WithNonZero16{niches::NonZero<std::int16_t>::create(5), {0, 0, 0, 0, 0, 0}});
+    CHECK(v1.holds<WithNonZero16>());
+    CHECK(v1.get<WithNonZero16>().nz.get() == 5);
+
+    auto v2 = V::create<SixByteAlt>(SixByteAlt{{'a', 'b', 'c', 'd', 'e', 'f'}});
+    CHECK(v2.holds<SixByteAlt>());
+    CHECK(v2.get<SixByteAlt>().c[5] == 'f');
+    CHECK_FALSE(v2.holds<WithNonZero16>());
 }
 
 TEST_CASE("Variant<Ts...>'s own discriminant is shrunk to fit and exposed as a niche") {
