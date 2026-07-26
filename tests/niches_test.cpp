@@ -129,6 +129,49 @@ namespace {
         static inline int bool_destroyed = 0;
     };
 
+    struct BigWithNiche {
+        double a;
+        double b;
+        bool flag;
+    };
+
+    struct SmallAlt {
+        int x;
+    };
+
+    struct NoNicheAtAll {
+        int x;
+        int y;
+    };
+
+    struct TinyAlt1 {
+        char a;
+    };
+    struct TinyAlt2 {
+        char a;
+    };
+    struct TinyAlt3 {
+        char a;
+    };
+
+    // A hand-shaped layout with the niche sandwiched in the middle: 8 bytes
+    // before, 1-byte niche, 7 bytes after. Deliberately reproduces the
+    // fragmentation case from the design discussion - 15 non-niche bytes
+    // exist in total, but not as one contiguous span.
+    struct DonorWithMidNiche {
+        char before[8];
+        bool flag;
+        char after[7];
+    };
+
+    struct TooBigToFitEitherSide {
+        char data[12];
+    };
+
+    struct FitsExactlyBefore {
+        char data[8];
+    };
+
 } // namespace
 
 // Simulates opting in a type you don't own (can't add a DeriveNiche base
@@ -315,4 +358,38 @@ TEST_CASE("Variant<Ts...> move-assignment destroys the old alternative, not the 
     CHECK(TrackBool::bool_destroyed == 1);
     CHECK(a.holds<TrackInt>());
     CHECK(a.get<TrackInt>().value == 7);
+}
+
+TEST_CASE("VariantLayout picks the largest alternative as donor") {
+    using L = niches::VariantLayout<SmallAlt, BigWithNiche>;
+    CHECK(L::donor == 1);
+}
+
+TEST_CASE("VariantLayout is niche-optimizable when the donor's niche has enough room") {
+    using L = niches::VariantLayout<SmallAlt, BigWithNiche>;
+    CHECK(L::niche_optimizable);
+}
+
+TEST_CASE("VariantLayout refuses optimization when the donor has no niche at all") {
+    using L = niches::VariantLayout<SmallAlt, NoNicheAtAll>;
+    CHECK_FALSE(L::niche_optimizable);
+}
+
+TEST_CASE("VariantLayout handles multiple non-donor alternatives sharing one niche") {
+    using L = niches::VariantLayout<TinyAlt1, TinyAlt2, TinyAlt3, BigWithNiche>;
+    CHECK(L::niche_optimizable);
+}
+
+TEST_CASE("VariantLayout correctly refuses a fragmented niche placement") {
+    // 8 bytes before the niche, 7 after - 15 non-niche bytes total, but not
+    // as one contiguous span. A 12-byte alternative needs one contiguous
+    // span and fits in neither.
+    CHECK(sizeof(DonorWithMidNiche) == 16);
+    CHECK(niches::Niche<DonorWithMidNiche>::range.offset == 8);
+
+    using LFail = niches::VariantLayout<TooBigToFitEitherSide, DonorWithMidNiche>;
+    CHECK_FALSE(LFail::niche_optimizable);
+
+    using LOk = niches::VariantLayout<FitsExactlyBefore, DonorWithMidNiche>;
+    CHECK(LOk::niche_optimizable);
 }

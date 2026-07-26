@@ -5,6 +5,7 @@
 #ifndef NICHES_NICHES_H
 #define NICHES_NICHES_H
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +208,98 @@ namespace niches {
 
     template <typename T, typename... Ts>
     inline constexpr let index_of_v = IndexOf<T, Ts...>::value;
+
+    // Total bit patterns representable in `width` bytes, mod 2^64: for
+    // width >= 8 this wraps to 0, which is the correct modular stand-in for
+    // 2^64 itself (can't represent 2^64 directly in a std::uint64_t), and
+    // available() below relies on that wraparound rather than working
+    // around it.
+    static fn constexpr total_patterns(std::size_t width)->std::uint64_t {
+        return width >= sizeof(std::uint64_t) ? std::uint64_t{0}
+                                              : (std::uint64_t{1} << (width * 8));
+    }
+
+    // How many distinct bit patterns a niche has left to give out. Used to
+    // check whether a niche can absorb enough reserved sentinel values for
+    // however many alternatives need one - the same role rustc_abi's
+    // Niche::available() plays in deciding whether niche-filling layout is
+    // even possible for a given enum.
+    static fn constexpr available(Range range)->std::uint64_t {
+        let total = total_patterns(range.width);
+        let valid_span = range.valid_start <= range.valid_end
+                             ? (range.valid_end - range.valid_start + 1)
+                             : (total - range.valid_start) + (range.valid_end + 1);
+        return total - valid_span;
+    }
+
+    static fn constexpr align_up(std::size_t offset, std::size_t alignment)->std::size_t {
+        return (offset + alignment - 1) / alignment * alignment;
+    }
+
+    // Whether an alternative of (alt_size, alt_align) can be placed inside
+    // a storage_size-byte buffer without touching [niche.offset,
+    // niche.offset + niche.width) - that region is the only thing telling
+    // apart "the donor is active" from "one specific other alternative is
+    // active", so nothing else may write there.
+    static fn constexpr fits_around_niche(std::size_t alt_size, std::size_t alt_align, Range niche,
+                                          std::size_t storage_size)
+        ->bool {
+        let fits_before = alt_size <= niche.offset;
+        let after_start = align_up(niche.offset + niche.width, alt_align);
+        let fits_after = after_start + alt_size <= storage_size;
+        return fits_before || fits_after;
+    }
+
+    // Which of Ts... is the "donor": the largest by sizeof, first one found
+    // on a tie - mirroring rustc's own primary heuristic of searching the
+    // largest variant's fields for a usable niche, rather than an
+    // exhaustive search over every variant.
+    template <typename... Ts> constexpr fn donor_index() -> std::size_t {
+        let sizes = std::array{sizeof(Ts)...};
+        let best = std::size_t{0};
+        for (let i = std::size_t{1}; i < sizeof...(Ts); ++i) {
+            if (sizes[i] > sizes[best]) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    // Whether Variant<Ts...> can drop its explicit discriminant entirely:
+    // the donor must have a niche with enough spare values for every other
+    // alternative (one reserved sentinel each), and each of those other
+    // alternatives must individually fit around the donor's niche field
+    // without overlapping it. Mirrors rustc's tagged-vs-niche-filling
+    // layout decision - this doesn't yet implement the niche-optimized
+    // storage itself, just the compile-time decision of whether it's
+    // possible.
+    template <typename... Ts> struct VariantLayout {
+        static constexpr let storage_size = std::max({sizeof(Ts)...});
+        static constexpr let storage_align = std::max({alignof(Ts)...});
+        static constexpr let donor = donor_index<Ts...>();
+        using Donor = std::tuple_element_t<donor, std::tuple<Ts...>>;
+
+        template <std::size_t I = 0> static constexpr fn all_others_fit(Range niche) -> bool {
+            if constexpr (I >= sizeof...(Ts)) {
+                return true;
+            } else if constexpr (I == donor) {
+                return all_others_fit<I + 1>(niche);
+            } else {
+                using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+                return fits_around_niche(sizeof(T), alignof(T), niche, storage_size) &&
+                       all_others_fit<I + 1>(niche);
+            }
+        }
+
+        static constexpr let niche_optimizable = [] {
+            if constexpr (!Niche<Donor>::has_niche) {
+                return false;
+            } else {
+                constexpr let niche = Niche<Donor>::range;
+                return available(niche) >= sizeof...(Ts) - 1 && all_others_fit<0>(niche);
+            }
+        }();
+    };
 
     // A general tagged union over Ts... - correct for any combination of
     // alternative types, with no niche awareness yet: index_ is a real,
