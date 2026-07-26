@@ -63,6 +63,37 @@ namespace {
         }
     };
 
+    struct BaseWithNiche {
+        bool flag;
+    };
+
+    struct DerivedFromNiche : BaseWithNiche {
+        int payload;
+    };
+
+    struct BaseA {
+        bool flag;
+    };
+
+    struct BaseB {
+        int number;
+    };
+
+    struct MultiBaseDerived : BaseA, BaseB {
+        char tail;
+    };
+
+    struct VBaseWithNiche {
+        bool flag;
+    };
+
+    // virtual inheritance alone already makes this non-trivially-copyable
+    // (confirmed empirically - copying a virtual base needs runtime vtable
+    // info), so it needs DeriveNiche to be considered for derivation at all.
+    struct VirtualDerivedNoOtherNiche : virtual VBaseWithNiche, niches::DeriveNiche {
+        int payload;
+    };
+
 } // namespace
 
 // Simulates opting in a type you don't own (can't add a DeriveNiche base
@@ -167,4 +198,29 @@ TEST_CASE("Niche<T> derives for a non-trivially-copyable type opted in via Allow
     CHECK(niches::Niche<NonTrivialOptedInViaTrait>::has_niche);
     CHECK(niches::Niche<NonTrivialOptedInViaTrait>::range.offset ==
           offsetof(NonTrivialOptedInViaTrait, flag));
+}
+
+TEST_CASE("Niche<T> derives from a niche-bearing non-virtual base") {
+    // DerivedFromNiche isn't standard-layout (both it and BaseWithNiche
+    // declare their own data members), so offsetof() on the inherited
+    // `flag` isn't well-defined here - checking width is enough to prove
+    // the base's niche was actually found, not just that has_niche is true
+    // by accident.
+    CHECK(niches::Niche<DerivedFromNiche>::has_niche);
+    CHECK(niches::Niche<DerivedFromNiche>::range.width == sizeof(bool));
+}
+
+TEST_CASE("Niche<T> finds a niche among multiple bases") {
+    CHECK(niches::Niche<MultiBaseDerived>::has_niche);
+    CHECK(niches::Niche<MultiBaseDerived>::range.width == sizeof(bool));
+}
+
+TEST_CASE("Niche<T> never treats a virtual base as a niche candidate") {
+    CHECK_FALSE(std::is_trivially_copyable_v<VirtualDerivedNoOtherNiche>);
+    CHECK(niches::AllowNicheDerivation<VirtualDerivedNoOtherNiche>::value);
+    // VBaseWithNiche itself genuinely has a niche, and this type is opted
+    // in - but the virtual base's offset can't be trusted (see find_niche's
+    // comment), so it must never be picked as a candidate. With no other
+    // niche-bearing member, this must come back false, not a wrong offset.
+    CHECK_FALSE(niches::Niche<VirtualDerivedNoOtherNiche>::has_niche);
 }

@@ -120,6 +120,10 @@ namespace niches {
         static constexpr let range = Range::create(0, sizeof(T*), 0, 0);
     };
 
+    // Real leaf niches are never zero bytes wide (bool/NonZero/NonNull are
+    // all sizeof(something) >= 1), so an all-zero Range unambiguously means
+    // "nothing found" - used below both as find_niche's starting value and
+    // as how Niche<T> derives has_niche from it without a second walk.
     template <typename T> constexpr fn find_niche() -> Range {
         let result = Range::create(0, 0, 0, 0);
         let found = false;
@@ -129,6 +133,34 @@ namespace niches {
         // an error) skip anything not accessible from here, which isn't a
         // friend of arbitrary T.
         constexpr let ctx = std::meta::access_context::unchecked();
+
+        // Bases first, since they physically precede a type's own members
+        // in the overwhelmingly common layout. Virtual bases are skipped
+        // entirely, never treated as niche candidates: a virtual base's
+        // offset is only meaningful relative to the most-derived object,
+        // not to T reflected in isolation - the same T used as a base of
+        // two different further-derived types can legitimately report two
+        // different offsets for the same shared virtual base, neither of
+        // which necessarily matches where it actually lives once embedded.
+        // is_trivially_copyable_v already excludes virtual inheritance from
+        // the automatic path (copying a virtual base needs runtime vtable
+        // info, so it can't be trivial), so this only matters for
+        // explicitly opted-in types - and even then, the offset can't be
+        // trusted, so it's never a candidate, opted in or not.
+        template for (constexpr let base : define_static_array(std::meta::bases_of(^^T, ctx))) {
+            if constexpr (!std::meta::is_virtual(base)) {
+                using BaseType = [:std::meta::type_of(base):];
+                if constexpr (Niche<BaseType>::has_niche) {
+                    if (!found) {
+                        constexpr auto inner = Niche<BaseType>::range;
+                        result = Range::create(std::meta::offset_of(base).bytes + inner.offset,
+                                               inner.width, inner.valid_start, inner.valid_end);
+                        found = true;
+                    }
+                }
+            }
+        }
+
         template for (constexpr let member :
                       define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
             using MemberType = [:std::meta::type_of(member):];
@@ -148,24 +180,8 @@ namespace niches {
         requires std::is_class_v<T> &&
                  (std::is_trivially_copyable_v<T> || AllowNicheDerivation<T>::value)
     struct Niche<T> {
-        static constexpr let has_niche = [] {
-            let found = false;
-            // unchecked, not current(): the derive mechanism applies uniformly
-            // to any class type with no opt-in, so it must be able to see
-            // private/protected members too - current() would silently (not
-            // an error) skip anything not accessible from here, which isn't a
-            // friend of arbitrary T.
-            constexpr let ctx = std::meta::access_context::unchecked();
-            template for (constexpr let member :
-                          define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-                using MemberType = [:std::meta::type_of(member):];
-                if constexpr (Niche<MemberType>::has_niche) {
-                    found = true;
-                }
-            }
-            return found;
-        }();
         static constexpr let range = find_niche<T>();
+        static constexpr let has_niche = range.width != 0;
     };
 } // namespace niches
 
