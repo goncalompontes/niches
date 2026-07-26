@@ -1,0 +1,151 @@
+//
+// Created by pontes on 7/26/26.
+//
+
+#ifndef NICHES_NICHES_H
+#define NICHES_NICHES_H
+#include <cassert>
+#include <cstdint>
+#include <meta>
+#include <type_traits>
+
+#pragma push_macro("let")
+#pragma push_macro("fn")
+#pragma push_macro("self")
+#undef let
+#undef fn
+#undef self
+#define let auto
+#define fn auto
+#define self this
+
+namespace niches {
+    struct Range {
+        std::size_t offset;
+        std::size_t width;
+        std::uint64_t valid_start;
+        std::uint64_t valid_end;
+
+        static constexpr fn create(std::size_t offset, std::size_t width, std::uint64_t valid_start,
+                                   std::uint64_t valid_end) -> Range {
+            return {.offset = offset,
+                    .width = width,
+                    .valid_start = valid_start,
+                    .valid_end = valid_end};
+        }
+    };
+
+    template <typename T> struct Niche {
+        static constexpr let has_niche = false;
+    };
+
+    static fn constexpr all_ones_mask(const std::size_t width)->std::uint64_t {
+        return width >= sizeof(std::uint64_t) ? ~std::uint64_t{0}
+                                              : (std::uint64_t{1} << (width * 8)) - 1;
+    }
+
+    template <> struct Niche<bool> {
+        static constexpr let has_niche = true;
+        static constexpr let range = Range::create(0, sizeof(bool), 0, 1);
+    };
+
+    template <typename T> class NonZero {
+        static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
+
+        public:
+        static fn create(T value) noexcept -> NonZero {
+            assert(value != 0);
+            return NonZero(value);
+        }
+
+        fn get() const noexcept -> T {
+            return self->value;
+        }
+
+        private:
+        explicit NonZero(T value) noexcept : value(value) {
+        }
+
+        T value;
+    };
+
+    template <typename T> struct Niche<NonZero<T>> {
+        static constexpr let has_niche = true;
+        static constexpr let range = Range::create(0, sizeof(T), 1, all_ones_mask(sizeof(T)));
+    };
+
+    template <typename T> class NonNull {
+        public:
+        static fn create(T* ptr) noexcept -> NonNull {
+            return NonNull(ptr);
+        }
+
+        fn get() const noexcept -> T* {
+            return self->ptr;
+        }
+
+        private:
+        explicit NonNull(T* ptr) noexcept : ptr(ptr) {
+        }
+
+        T* ptr;
+    };
+
+    template <typename T> struct Niche<NonNull<T>> {
+        static constexpr let has_niche = true;
+        static constexpr let range = Range::create(0, sizeof(T*), 0, 0);
+    };
+
+    template <typename T> constexpr fn find_niche() -> Range {
+        let result = Range::create(0, 0, 0, 0);
+        let found = false;
+        // unchecked, not current(): the derive mechanism applies uniformly
+        // to any class type with no opt-in, so it must be able to see
+        // private/protected members too - current() would silently (not
+        // an error) skip anything not accessible from here, which isn't a
+        // friend of arbitrary T.
+        constexpr let ctx = std::meta::access_context::unchecked();
+        template for (constexpr let member :
+                      define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
+            using MemberType = [:std::meta::type_of(member):];
+            if constexpr (Niche<MemberType>::has_niche) {
+                if (!found) {
+                    constexpr auto inner = Niche<MemberType>::range;
+                    result = Range::create(std::meta::offset_of(member).bytes + inner.offset,
+                                           inner.width, inner.valid_start, inner.valid_end);
+                    found = true;
+                }
+            }
+        }
+        return result;
+    }
+
+    template <typename T>
+        requires std::is_class_v<T>
+    struct Niche<T> {
+        static constexpr let has_niche = [] {
+            let found = false;
+            // unchecked, not current(): the derive mechanism applies uniformly
+            // to any class type with no opt-in, so it must be able to see
+            // private/protected members too - current() would silently (not
+            // an error) skip anything not accessible from here, which isn't a
+            // friend of arbitrary T.
+            constexpr let ctx = std::meta::access_context::unchecked();
+            template for (constexpr let member :
+                          define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
+                using MemberType = [:std::meta::type_of(member):];
+                if constexpr (Niche<MemberType>::has_niche) {
+                    found = true;
+                }
+            }
+            return found;
+        }();
+        static constexpr let range = find_niche<T>();
+    };
+} // namespace niches
+
+#pragma pop_macro("self")
+#pragma pop_macro("fn")
+#pragma pop_macro("let")
+
+#endif // NICHES_NICHES_H

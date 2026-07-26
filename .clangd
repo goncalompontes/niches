@@ -1,0 +1,19 @@
+# clangd is Clang under the hood, and Clang has no C++26 reflection support
+# yet: it doesn't recognize -freflection as a flag at all (hard error,
+# "unknown argument"), which would otherwise break clangd's parsing of the
+# whole file, not just the lines that use ^^. Stripping it here lets clangd
+# parse everything else in a file correctly; only the actual reflection
+# expressions will still show as errors; that part isn't fixable from
+# config, since it's a real gap in Clang's grammar, not a flag Clang is
+# choosing to ignore.
+#
+# The -fmodules-ts/-fmodule-mapper/-fdeps-format flags are unrelated to
+# reflection - they're Ninja's C++20 module dependency-scanning flags, which
+# GCC understands and Clang doesn't. Same fix, different flag.
+CompileFlags:
+  CompilationDatabase: cmake-build-debug
+  Remove:
+    - -freflection
+    - -fmodules-ts
+    - -fmodule-mapper=*
+    - -fdeps-format=*
