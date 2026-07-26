@@ -121,7 +121,11 @@ namespace niches {
 
     template <typename T> struct Niche<NonNull<T>> {
         static constexpr let has_niche = true;
-        static constexpr let range = Range::create(0, sizeof(T*), 0, 0);
+        // valid_start/valid_end describe what's VALID, not what's excluded:
+        // {0, 0} would mean "only the null pattern is a legal pointer",
+        // exactly backwards. Same shape as NonZero<T> - exclude only the
+        // all-zero pattern - so valid = [1, all_ones_mask(width)].
+        static constexpr let range = Range::create(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
     };
 
     // Real leaf niches are never zero bytes wide (bool/NonZero/NonNull are

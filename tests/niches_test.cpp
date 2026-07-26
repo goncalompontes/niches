@@ -175,8 +175,13 @@ TEST_CASE("Niche<NonNull<T>> excludes exactly the null pointer value") {
     CHECK(niches::Niche<niches::NonNull<int>>::has_niche);
     auto range = niches::Niche<niches::NonNull<int>>::range;
     CHECK(range.width == sizeof(int*));
-    CHECK(range.valid_start == 0);
-    CHECK(range.valid_end == 0);
+    // valid_start/valid_end describe what's VALID (everything but null),
+    // not what's excluded - {0, 0} would mean "only null is legal",
+    // exactly backwards. Checking against all_ones_mask directly rather
+    // than a second hardcoded literal, so this can't silently drift from
+    // the same formula the implementation uses.
+    CHECK(range.valid_start == 1);
+    CHECK(range.valid_end == niches::all_ones_mask(sizeof(int*)));
 }
 
 TEST_CASE("Niche<T> derives from a niche-bearing member for aggregate types") {
