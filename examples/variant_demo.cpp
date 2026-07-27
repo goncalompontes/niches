@@ -65,7 +65,7 @@ int main() {
     section("emplace construction: build a payload in place, with any constructor arguments");
     using PointOrTag = niches::Variant<Point, bool>;
     auto emplaced = PointOrTag::create<Point>(3.0, 4.0, false);
-    emplaced.if_let<Point>([](Point& p) { std::printf("  emplaced Point.x = %.1f\n", p.x); });
+    std::move(emplaced).if_let<Point>([](Point&& p) { std::printf("  emplaced Point.x = %.1f\n", p.x); });
 
     section("try your own combination here");
     // using MyVariant = niches::Variant<...>;
