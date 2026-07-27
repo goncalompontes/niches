@@ -548,9 +548,8 @@ TEST_CASE("Niche<std::reference_wrapper<T>> excludes exactly the null pointer va
     CHECK(reinterpret_cast<const void*>(&rw.get()) == *reinterpret_cast<int* const*>(&rw));
 }
 
-TEST_CASE("Niche<T&>/Niche<T&&> use sizeof(T*), not sizeof(T&), for their width - a small "
-          "referent specifically, since a mixup would silently produce the right answer for a "
-          "pointer-sized referent like double&") {
+TEST_CASE("Niche<T&>/Niche<T&&> use sizeof(T*), not sizeof(T&), for their width - checked with a "
+          "small referent, since the mistake hides for a pointer-sized one like double&") {
     CHECK(niches::Niche<int&>::has_niche);
     CHECK(niches::Niche<int&>::range.width == sizeof(void*));
     CHECK(niches::Niche<int&&>::has_niche);
@@ -1000,9 +999,8 @@ TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() corr
     CHECK(TrackBool::bool_destroyed == 0);
 }
 
-TEST_CASE("is_alternative_v/all_distinct_v report correctly - no compile-time infrastructure "
-          "exists to test the static_asserts that gate on them directly, so this checks the "
-          "underlying boolean traits instead") {
+TEST_CASE("is_alternative_v/all_distinct_v report correctly - checked directly, since there's no "
+          "infrastructure here for compile-time 'must fail to compile' tests") {
     static_assert(niches::is_alternative_v<int, int, bool>);
     static_assert(!niches::is_alternative_v<double, int, bool>);
     static_assert(niches::all_distinct_v<int, bool, double>);
@@ -1150,8 +1148,7 @@ TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args
 }
 
 TEST_CASE("Variant<Ts...>::get<T>() on the wrong alternative returns an empty Option instead of "
-          "triggering UB - previously impossible to express, since get<T>() used to assert then "
-          "read through a dangling reinterpret_cast regardless of build configuration") {
+          "triggering UB, previously impossible to express since get<T>() used to just assert") {
     using V = niches::Variant<int, bool>;
     auto v = V::create<int>(42);
     CHECK(v.holds<int>());
