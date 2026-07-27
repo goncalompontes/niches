@@ -924,6 +924,44 @@ TEST_CASE("Variant<T> with a single alternative reduces to exactly that alternat
     CHECK(niches::Niche<V>::range.valid_end == 1);
 }
 
+TEST_CASE("Variant<T> with a single alternative that has NO niche of its own still drops its "
+          "discriminant entirely - a single alternative is unconditionally active, so there's "
+          "nothing to discriminate regardless of whether it has a niche") {
+    // Regression test for a real bug: sizeof(Variant<int>) was 8 (a full
+    // discriminant byte plus padding to align the 4-byte payload), not 4,
+    // because niche_optimizable used to require the donor to have a
+    // niche unconditionally - correct whenever there's more than one
+    // alternative, but int has none and there was nothing else to fall
+    // back on for the single-alternative case.
+    using V = niches::Variant<int>;
+    CHECK(V::is_niche_optimized);
+    CHECK(sizeof(V) == sizeof(int));
+
+    auto v = V::create<int>(42);
+    CHECK(v.holds<int>());
+    CHECK(v.index() == 0);
+    v.match([](int& i) { CHECK(i == 42); });
+    v.if_let<int>([](int& i) { CHECK(i == 42); });
+
+    auto moved = std::move(v);
+    CHECK(moved.holds<int>());
+    moved.if_let<int>([](int& i) { CHECK(i == 42); });
+
+    // int itself has no niche, and there's no discriminant to shrink into
+    // one either - Variant<int> correctly offers nothing to an outer
+    // consumer.
+    CHECK_FALSE(niches::Niche<V>::has_niche);
+}
+
+TEST_CASE("a struct containing a Variant<T> member where T has no niche of its own does not "
+          "pick up a bogus derived niche") {
+    struct HasSingleAltVariant : niches::DeriveNiche {
+        niches::Variant<int> v;
+        int payload;
+    };
+    CHECK_FALSE(niches::Niche<HasSingleAltVariant>::has_niche);
+}
+
 TEST_CASE("Variant<Ts...> const-qualified if_let<T>() returns the active alternative") {
     using V = niches::Variant<int, bool>;
     const V v = V::create<int>(99);
@@ -1212,17 +1250,20 @@ TEST_CASE("Variant<Ts...>::match() and if_let<T>()'s then/else form accept a mut
     using V = niches::Variant<Custom, int>;
     auto v = V::create<int>(9);
 
-    auto r1 = v.match([](Custom&) { return -1; }, [](auto& x) {
-        x += 1;
-        return x;
-    });
+    auto r1 = v.match([](Custom&) { return -1; },
+                      [](auto& x) {
+                          x += 1;
+                          return x;
+                      });
     CHECK(r1 == 10);
     CHECK(v.if_let<int>([](int& x) { return x; }, [] { return -1; }) == 10);
 
-    auto r2 = v.if_let<int>([](auto& x) {
-        x += 1;
-        return x;
-    }, [] { return -1; });
+    auto r2 = v.if_let<int>(
+        [](auto& x) {
+            x += 1;
+            return x;
+        },
+        [] { return -1; });
     CHECK(r2 == 11);
     CHECK(v.if_let<int>([](int& x) { return x; }, [] { return -1; }) == 11);
 }

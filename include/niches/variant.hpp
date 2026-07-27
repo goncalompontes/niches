@@ -115,14 +115,18 @@ namespace niches {
         return best;
     }
 
-    // Whether Variant<Ts...> can drop its explicit discriminant entirely:
-    // the donor must have a niche with enough spare values for every other
-    // alternative (one reserved sentinel each), and each of those other
-    // alternatives must individually fit around the donor's niche field
-    // without overlapping it. Mirrors rustc's tagged-vs-niche-filling
-    // layout decision - this doesn't yet implement the niche-optimized
-    // storage itself, just the compile-time decision of whether it's
-    // possible.
+    // Whether Variant<Ts...> can drop its explicit discriminant entirely.
+    // Two distinct reasons this can happen: (1) a single alternative has
+    // nothing to discriminate at all - it's unconditionally active, so
+    // zero discriminant bits are ever needed regardless of whether that
+    // alternative has a niche of its own; (2) for two or more
+    // alternatives, the donor must have a niche with enough spare values
+    // for every other alternative (one reserved sentinel each), and each
+    // of those other alternatives must individually fit around the
+    // donor's niche field without overlapping it. Mirrors rustc's
+    // tagged-vs-niche-filling layout decision for (2) - this doesn't yet
+    // implement the niche-optimized storage itself, just the compile-time
+    // decision of whether it's possible.
     template <typename... Ts> struct VariantLayout {
         static constexpr let storage_size = std::max({sizeof(StorageRepresentation<Ts>)...});
         static constexpr let storage_align = std::max({alignof(StorageRepresentation<Ts>)...});
@@ -142,8 +146,18 @@ namespace niches {
             }
         }
 
+        // The sizeof...(Ts) == 1 branch must come first and short-circuit
+        // unconditionally: it's the one case where niche_optimizable can
+        // be true even though the donor has no niche of its own (e.g.
+        // Variant<int> - int has no niche, but a single alternative is
+        // unconditionally active, so there's nothing to discriminate
+        // regardless). Every other branch here assumes reaching it means
+        // Niche<Donor>::has_niche is true, and Niche<Donor>::range only
+        // exists as a member when that's the case.
         static constexpr let niche_optimizable = [] {
-            if constexpr (!Niche<Donor>::has_niche) {
+            if constexpr (sizeof...(Ts) == 1) {
+                return true;
+            } else if constexpr (!Niche<Donor>::has_niche) {
                 return false;
             } else {
                 constexpr let niche = Niche<Donor>::range;
@@ -221,21 +235,23 @@ namespace niches {
     // was never a valid move-from-const path even under the old &&
     // overload, which simply wasn't callable on a const object at all).
     template <typename Self, typename T>
-    using SelfMatchArg =
-        std::conditional_t<std::is_const_v<std::remove_reference_t<Self>>, ConstMatchArg<T>,
-                           std::conditional_t<std::is_lvalue_reference_v<Self>, MatchArg<T>,
-                                              RvalueMatchArg<T>>>;
+    using SelfMatchArg = std::conditional_t<
+        std::is_const_v<std::remove_reference_t<Self>>, ConstMatchArg<T>,
+        std::conditional_t<std::is_lvalue_reference_v<Self>, MatchArg<T>, RvalueMatchArg<T>>>;
 
     // A general tagged union over Ts..., correct for any combination of
     // alternative types. When VariantLayout<Ts...>::niche_optimizable is
-    // true, storage drops its discriminant field entirely and reuses the
-    // donor alternative's own niche field as the tag: the donor's own
-    // valid pattern means "the donor is active", and each other
-    // alternative gets one reserved sentinel pattern (drawn from the
-    // niche's spare values via nth_spare_value) written into that same
-    // field, with its payload placed immediately before or after the
-    // niche field per fits_around_niche's decision. Otherwise, storage
-    // keeps an explicit discriminant, shrunk to the smallest type that
+    // true, storage drops its discriminant field entirely - either because
+    // a single alternative is unconditionally active (nothing to
+    // discriminate, regardless of whether it has a niche of its own - e.g.
+    // Variant<int>), or because it reuses the donor alternative's own
+    // niche field as the tag: the donor's own valid pattern means "the
+    // donor is active", and each other alternative gets one reserved
+    // sentinel pattern (drawn from the niche's spare values via
+    // nth_spare_value) written into that same field, with its payload
+    // placed immediately before or after the niche field per
+    // fits_around_niche's decision. Otherwise, storage keeps an explicit
+    // discriminant, shrunk to the smallest type that
     // fits sizeof...(Ts) values - and even then, Niche<Variant<Ts...>>
     // below still exposes whatever spare patterns that shrunk field has
     // left as a niche of its own.
@@ -408,8 +424,9 @@ namespace niches {
         // compiler to rank overloads by), but unifying it too keeps every
         // ref-qualified trio in this class following one pattern.
         template <typename T, typename Self, typename Fn>
-        fn if_let(this Self&& that, Fn&& func) noexcept(
-            std::is_nothrow_invocable_v<Fn&, SelfMatchArg<Self, T>>) -> void {
+        fn if_let(this Self&& that,
+                  Fn&& func) noexcept(std::is_nothrow_invocable_v<Fn&, SelfMatchArg<Self, T>>)
+            -> void {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
             if (that.template holds<T>()) {
                 func(std::forward<Self>(that).template extract<index_of_v<T, Ts...>>());
@@ -624,10 +641,16 @@ namespace niches {
         // read back out of the donor's niche bytes - a pattern inside the
         // donor's own valid range means the donor is active, and any
         // other specific reserved pattern identifies exactly one other
-        // alternative.
+        // alternative. A single alternative is unconditionally active - no
+        // bytes to read at all, and Niche<Layout::Donor>::range wouldn't
+        // even exist as a member if that alternative has no niche of its
+        // own (e.g. Variant<int>), so this must short-circuit before ever
+        // naming it.
         fn active_index() const noexcept -> std::size_t {
             if constexpr (!is_niche_optimized) {
                 return static_cast<std::size_t>(self->index_);
+            } else if constexpr (sizeof...(Ts) == 1) {
+                return 0;
             } else {
                 constexpr let niche = Niche<typename Layout::Donor>::range;
                 let tag = read_bytes(&self->storage_[niche.offset], niche.width);
@@ -717,8 +740,9 @@ namespace niches {
         alignas(storage_align) unsigned char storage_[storage_size];
     };
 
-    // Variant<Ts...>'s own niche. Two cases, both ultimately expressed as
-    // "some spare patterns beyond a valid range in a specific field":
+    // Variant<Ts...>'s own niche. Three cases, the first two ultimately
+    // expressed as "some spare patterns beyond a valid range in a
+    // specific field":
     //
     //  - Niche-optimized storage has no separate tag; the field IS the
     //    donor's own niche field, and everything Variant<Ts...> itself
@@ -729,6 +753,12 @@ namespace niches {
     //    new valid_end is simply the last sentinel actually consumed.
     //    Whatever's left beyond that remains a real niche, enabling
     //    further nesting exactly like any other leaf niche.
+    //  - A single alternative with no niche of its own (e.g.
+    //    Variant<int>) is also niche_optimizable (nothing to
+    //    discriminate), but there's no donor niche to derive a range
+    //    from and nothing to offer an outer consumer either - the
+    //    all-zero Range sentinel, same as "not found" elsewhere in this
+    //    library.
     //  - Otherwise, it's the shrunk discriminant's own spare capacity, as
     //    established when Discriminant was first shrunk.
     template <typename... Ts> struct Niche<Variant<Ts...>> {
@@ -737,13 +767,17 @@ namespace niches {
 
         static constexpr let range = [] {
             if constexpr (Layout::niche_optimizable) {
-                constexpr let donor_niche = Niche<typename Layout::Donor>::range;
-                constexpr let consumed = sizeof...(Ts) - 1;
-                constexpr let new_valid_end = consumed == 0
-                                                  ? donor_niche.valid_end
-                                                  : nth_spare_value(donor_niche, consumed - 1);
-                return Range::create(donor_niche.offset, donor_niche.width, donor_niche.valid_start,
-                                     new_valid_end);
+                if constexpr (Niche<typename Layout::Donor>::has_niche) {
+                    constexpr let donor_niche = Niche<typename Layout::Donor>::range;
+                    constexpr let consumed = sizeof...(Ts) - 1;
+                    constexpr let new_valid_end = consumed == 0
+                                                      ? donor_niche.valid_end
+                                                      : nth_spare_value(donor_niche, consumed - 1);
+                    return Range::create(donor_niche.offset, donor_niche.width,
+                                         donor_niche.valid_start, new_valid_end);
+                } else {
+                    return Range::create(0, 0, 0, 0);
+                }
             } else {
                 return Range::create(V::discriminant_offset(), sizeof(typename V::Discriminant), 0,
                                      sizeof...(Ts) - 1);

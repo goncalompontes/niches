@@ -65,7 +65,15 @@ int main() {
     section("emplace construction: build a payload in place, with any constructor arguments");
     using PointOrTag = niches::Variant<Point, bool>;
     auto emplaced = PointOrTag::create<Point>(3.0, 4.0, false);
-    std::move(emplaced).if_let<Point>([](Point&& p) { std::printf("  emplaced Point.x = %.1f\n", p.x); });
+    std::move(emplaced).if_let<Point>(
+        [](Point&& p) { std::printf("  emplaced Point.x = %.1f\n", p.x); });
+
+    section("a single-alternative Variant<T> always drops its discriminant entirely, even when "
+            "T has no niche of its own - there's only one possible state, so there's nothing to "
+            "discriminate regardless");
+    using SoloInt = niches::Variant<int>;
+    std::printf("  sizeof(int) = %zu, sizeof(Variant<int>) = %zu (is_niche_optimized = %d)\n",
+                sizeof(int), sizeof(SoloInt), (int)SoloInt::is_niche_optimized);
 
     section("try your own combination here");
     // using MyVariant = niches::Variant<...>;
