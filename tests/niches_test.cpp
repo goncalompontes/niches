@@ -407,17 +407,9 @@ namespace fuzz_probes {
         (check_move_assign_from<V, Ts, Ts...>(), ...);
     }
 
-    using Pool = std::tuple<Tiny,
-                            SmallNoNiche,
-                            MediumNoNiche,
-                            LargeNoNiche,
-                            NicheAtFront,
-                            NicheAtEnd,
-                            NicheInMiddle,
-                            MultiByteNiche32,
-                            MultiByteNiche16,
-                            NestedVariantNiche,
-                            NestedNicheOptimizedVariant>;
+    using Pool = std::tuple<Tiny, SmallNoNiche, MediumNoNiche, LargeNoNiche, NicheAtFront,
+                            NicheAtEnd, NicheInMiddle, MultiByteNiche32, MultiByteNiche16,
+                            NestedVariantNiche, NestedNicheOptimizedVariant>;
     inline constexpr std::size_t pool_size = std::tuple_size_v<Pool>;
 
     template <std::size_t I, std::size_t J> void check_pair_ij() {
@@ -452,9 +444,7 @@ TEST_CASE("Variant<Ts...> fuzz sweep: curated 3-way and 4-way combinations round
     check_variant_combination<NicheAtFront, NicheAtEnd, NestedNicheOptimizedVariant>();
     check_variant_combination<Tiny, SmallNoNiche, MediumNoNiche, LargeNoNiche>();
     check_variant_combination<NicheAtFront, NicheAtEnd, NicheInMiddle, MultiByteNiche32>();
-    check_variant_combination<Tiny,
-                              MultiByteNiche32,
-                              NestedVariantNiche,
+    check_variant_combination<Tiny, MultiByteNiche32, NestedVariantNiche,
                               NestedNicheOptimizedVariant>();
 }
 
@@ -1590,4 +1580,137 @@ TEST_CASE("Variant<Ts...> mutation cycling correctly dispatches across four dist
         CHECK(v.index() == 3);
         v.if_let<BiggerWithNiche>([&](BiggerWithNiche& b) { CHECK(b.flag == (round % 2 == 0)); });
     }
+}
+
+// match()/active_index() dispatch through two different mechanisms
+// depending on sizeof...(Ts): a real switch statement (confirmed via -O2
+// disassembly to let the compiler pick jump-table/bit-test/comparison-
+// tree lowering on its own, rather than an always-linear if-chain) up to
+// dispatch_switch_cap alternatives, and the original recursive if-chain
+// above it. Both paths must produce identical results - these tests
+// exercise each specifically.
+TEST_CASE("Variant<Ts...>::match() correctly dispatches every alternative of a genuinely "
+          "divergent-shape 8-way niche-optimized Variant (the switch-based dispatch path)") {
+    struct A {
+        double x;
+        bool valid;
+    };
+    struct B {
+        char name[8];
+    };
+    struct C {
+        long long counter;
+    };
+    struct D {
+        float ratio;
+        int tag;
+    };
+    struct E {
+        unsigned char bytes[3];
+    };
+    struct F {
+        short pair[2];
+    };
+    struct G {
+        int a, b;
+    };
+    struct H {
+        bool flags[4];
+    };
+    using V = niches::Variant<A, B, C, D, E, F, G, H>;
+    CHECK(V::is_niche_optimized);
+
+    auto dispatch = [](V& v) {
+        return v.match([](A&) { return 0; }, [](B&) { return 1; }, [](C&) { return 2; },
+                       [](D&) { return 3; }, [](E&) { return 4; }, [](F&) { return 5; },
+                       [](G&) { return 6; }, [](H&) { return 7; });
+    };
+
+    auto va = V::create<A>(A{1.0, true});
+    CHECK(va.index() == 0);
+    CHECK(dispatch(va) == 0);
+    auto vb = V::create<B>(B{"x"});
+    CHECK(vb.index() == 1);
+    CHECK(dispatch(vb) == 1);
+    auto vc = V::create<C>(C{42});
+    CHECK(vc.index() == 2);
+    CHECK(dispatch(vc) == 2);
+    auto vd = V::create<D>(D{1.5f, 7});
+    CHECK(vd.index() == 3);
+    CHECK(dispatch(vd) == 3);
+    auto ve = V::create<E>(E{{1, 2, 3}});
+    CHECK(ve.index() == 4);
+    CHECK(dispatch(ve) == 4);
+    auto vf = V::create<F>(F{{5, 6}});
+    CHECK(vf.index() == 5);
+    CHECK(dispatch(vf) == 5);
+    auto vg = V::create<G>(G{9, 10});
+    CHECK(vg.index() == 6);
+    CHECK(dispatch(vg) == 6);
+    auto vh = V::create<H>(H{{true, false, true, false}});
+    CHECK(vh.index() == 7);
+    CHECK(dispatch(vh) == 7);
+}
+
+namespace beyond_dispatch_cap {
+    // The donor must be the *largest* alternative (donor_index() picks by
+    // sizeof, first on a tie) and must actually have a niche - so the
+    // real, data-carrying type goes first and ties on sizeof with every
+    // other (empty) marker, winning the tie by pack order. An empty
+    // marker's effective_payload_size is 0, so it trivially fits
+    // "before" the donor's own niche field regardless of that niche's
+    // width - unlike a same-sized type that actually carries data (e.g.
+    // another bool-holding struct), which would have nowhere left to
+    // store its own value once the donor's niche fully occupies the
+    // shared storage.
+    struct RealBool {
+        bool v;
+    };
+    template <int N> struct Marker {};
+} // namespace beyond_dispatch_cap
+
+// 33 alternatives - one past dispatch_switch_cap - to exercise
+// match_dispatch<I>/match_sentinel<I>'s original recursive-chain
+// fallback, not the new switch-based path (which only handles up to
+// dispatch_switch_cap alternatives).
+TEST_CASE("Variant<Ts...>::match()/index() still dispatch correctly beyond "
+          "dispatch_switch_cap alternatives, via the original recursive-chain fallback") {
+    using namespace beyond_dispatch_cap;
+    using V =
+        niches::Variant<RealBool, Marker<0>, Marker<1>, Marker<2>, Marker<3>, Marker<4>, Marker<5>,
+                        Marker<6>, Marker<7>, Marker<8>, Marker<9>, Marker<10>, Marker<11>,
+                        Marker<12>, Marker<13>, Marker<14>, Marker<15>, Marker<16>, Marker<17>,
+                        Marker<18>, Marker<19>, Marker<20>, Marker<21>, Marker<22>, Marker<23>,
+                        Marker<24>, Marker<25>, Marker<26>, Marker<27>, Marker<28>, Marker<29>,
+                        Marker<30>, Marker<31>>;
+    CHECK(V::is_niche_optimized);
+
+    auto v0 = V::create<RealBool>(RealBool{true});
+    CHECK(v0.index() == 0);
+    CHECK(v0.holds<RealBool>());
+    v0.if_let<RealBool>([](RealBool& b) { CHECK(b.v); });
+
+    auto v17 = V::create<Marker<16>>(Marker<16>{});
+    CHECK(v17.index() == 17);
+    CHECK(v17.holds<Marker<16>>());
+
+    auto v32 = V::create<Marker<31>>(Marker<31>{});
+    CHECK(v32.index() == 32);
+    int last = v32.match(
+        [](RealBool&) { return -1; }, [](Marker<0>&) { return 0; }, [](Marker<1>&) { return 1; },
+        [](Marker<2>&) { return 2; }, [](Marker<3>&) { return 3; }, [](Marker<4>&) { return 4; },
+        [](Marker<5>&) { return 5; }, [](Marker<6>&) { return 6; }, [](Marker<7>&) { return 7; },
+        [](Marker<8>&) { return 8; }, [](Marker<9>&) { return 9; }, [](Marker<10>&) { return 10; },
+        [](Marker<11>&) { return 11; }, [](Marker<12>&) { return 12; },
+        [](Marker<13>&) { return 13; }, [](Marker<14>&) { return 14; },
+        [](Marker<15>&) { return 15; }, [](Marker<16>&) { return 16; },
+        [](Marker<17>&) { return 17; }, [](Marker<18>&) { return 18; },
+        [](Marker<19>&) { return 19; }, [](Marker<20>&) { return 20; },
+        [](Marker<21>&) { return 21; }, [](Marker<22>&) { return 22; },
+        [](Marker<23>&) { return 23; }, [](Marker<24>&) { return 24; },
+        [](Marker<25>&) { return 25; }, [](Marker<26>&) { return 26; },
+        [](Marker<27>&) { return 27; }, [](Marker<28>&) { return 28; },
+        [](Marker<29>&) { return 29; }, [](Marker<30>&) { return 30; },
+        [](Marker<31>&) { return 31; });
+    CHECK(last == 31);
 }

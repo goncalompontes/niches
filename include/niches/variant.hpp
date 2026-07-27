@@ -455,7 +455,21 @@ namespace niches {
                 (std::is_same_v<R, std::invoke_result_t<decltype(ovl)&, SelfMatchArg<Self, Ts>>> &&
                  ...),
                 "match() closures must all return the same type");
-            return std::forward<Self>(that).template match_dispatch<0>(ovl, that.active_index());
+            // Two dispatch strategies, chosen purely by alternative count -
+            // confirmed via actual -O2 disassembly, not just reasoned
+            // about (see the codegen-comparison notes above
+            // match_dispatch_switch below): the recursive if-chain below
+            // this threshold has negligible cost and the switch-based path
+            // adds no benefit for very small counts, but past
+            // dispatch_switch_cap a real switch lets the compiler choose
+            // jump-table/bit-test/tree lowering on its own merits instead
+            // of always paying for a linear walk.
+            if constexpr (sizeof...(Ts) <= dispatch_switch_cap) {
+                return std::forward<Self>(that).match_dispatch_switch(ovl, that.active_index());
+            } else {
+                return std::forward<Self>(that).template match_dispatch<0>(ovl,
+                                                                           that.active_index());
+            }
         }
 
         // Single-branch visitor: T is given explicitly, so unlike match()
@@ -642,6 +656,91 @@ namespace niches {
             }
         }
 
+        // Above this many alternatives, match_dispatch_switch/
+        // rank_to_index_switch below fall back to the plain recursive
+        // chains (match_dispatch<I>/match_sentinel<I>) instead - both are
+        // hand-unrolled up to a fixed case count (mirroring libstdc++'s
+        // own fixed-size std::visit fast path, which stops at 11), and
+        // this project's Variant<Ts...> is not expected to realistically
+        // exceed a few dozen alternatives, so 32 leaves generous headroom
+        // without an open-ended macro expansion.
+        static constexpr let dispatch_switch_cap = std::size_t{32};
+
+        // Real switch statement over the already-resolved active index,
+        // in place of match_dispatch<I>'s recursive if-chain - confirmed
+        // via actual -O2 x86_64 disassembly (not just reasoned about) that
+        // this is what actually lets GCC choose a jump table for dense,
+        // large-enough alternative counts: a chain of recursively-
+        // instantiated single-value `if`s, even after full inlining,
+        // never gets recognized by the switch-lowering pass, because
+        // there's no genuine switch construct left for it to act on by
+        // the time that pass runs - only a literal `switch` in the source
+        // does. Each case still calls ovl(extract<I>()) directly inline
+        // (not through a function pointer): an earlier function-pointer-
+        // vtable prototype was measured to compile down to a real indirect
+        // *call* into a separate, non-inlined function per alternative -
+        // matching mpark/variant's own documented reason for moving away
+        // from that approach (in their case-cited 3x regression) - whereas
+        // this keeps every branch's body visible for inlining at the call
+        // site, exactly like libstdc++'s own <=11-alternative std::visit
+        // fast path.
+        //
+        // Every case clamps its tuple_element_t index to a valid slot
+        // (I < N ? I : 0) so cases beyond this Variant's own alternative
+        // count stay well-formed to instantiate regardless of N -
+        // discarded at runtime via the if constexpr guard, never actually
+        // reachable there.
+        template <typename Self, typename Ovl>
+        fn match_dispatch_switch(this Self&& that, Ovl& ovl, std::size_t active) -> decltype(auto) {
+            constexpr let n = sizeof...(Ts);
+#define NICHES_MATCH_CASE(I)                                                                       \
+    case (I):                                                                                      \
+        if constexpr ((I) < n) {                                                                   \
+            using T = std::tuple_element_t<((I) < n ? (I) : 0), std::tuple<Ts...>>;                \
+            static_assert(std::is_invocable_v<Ovl&, SelfMatchArg<Self, T>>,                        \
+                          "match() has no closure whose overload matches this alternative");       \
+            return ovl(std::forward<Self>(that).template extract<((I) < n ? (I) : 0)>());          \
+        } else {                                                                                   \
+            __builtin_unreachable();                                                               \
+        }
+            switch (active) {
+                NICHES_MATCH_CASE(0)
+                NICHES_MATCH_CASE(1)
+                NICHES_MATCH_CASE(2)
+                NICHES_MATCH_CASE(3)
+                NICHES_MATCH_CASE(4)
+                NICHES_MATCH_CASE(5)
+                NICHES_MATCH_CASE(6)
+                NICHES_MATCH_CASE(7)
+                NICHES_MATCH_CASE(8)
+                NICHES_MATCH_CASE(9)
+                NICHES_MATCH_CASE(10)
+                NICHES_MATCH_CASE(11)
+                NICHES_MATCH_CASE(12)
+                NICHES_MATCH_CASE(13)
+                NICHES_MATCH_CASE(14)
+                NICHES_MATCH_CASE(15)
+                NICHES_MATCH_CASE(16)
+                NICHES_MATCH_CASE(17)
+                NICHES_MATCH_CASE(18)
+                NICHES_MATCH_CASE(19)
+                NICHES_MATCH_CASE(20)
+                NICHES_MATCH_CASE(21)
+                NICHES_MATCH_CASE(22)
+                NICHES_MATCH_CASE(23)
+                NICHES_MATCH_CASE(24)
+                NICHES_MATCH_CASE(25)
+                NICHES_MATCH_CASE(26)
+                NICHES_MATCH_CASE(27)
+                NICHES_MATCH_CASE(28)
+                NICHES_MATCH_CASE(29)
+                NICHES_MATCH_CASE(30)
+                NICHES_MATCH_CASE(31)
+            }
+#undef NICHES_MATCH_CASE
+            __builtin_unreachable();
+        }
+
         // Marks alternative I as the active one, without touching any
         // payload bytes - shared by both construct<T> overloads below,
         // called once per construction regardless of which one runs.
@@ -702,7 +801,35 @@ namespace niches {
                 if (value_in_range(tag, niche.valid_start, niche.valid_end)) {
                     return Layout::donor;
                 }
-                return self->template match_sentinel<0>(tag);
+                // Same dispatch_switch_cap threshold and reasoning as
+                // match()/match_dispatch_switch above - below the cap,
+                // resolve the tag's rank via O(1) arithmetic instead of
+                // match_sentinel<I>'s recursive equality chain.
+                //
+                // non_donor_sentinel<I>() hands out tags as a dense,
+                // contiguous run - (niche.valid_end + 1 +
+                // non_donor_rank<I>()) mod total - starting right after
+                // the donor's own valid range (see nth_spare_value in
+                // range.hpp). That means the rank a given tag corresponds
+                // to is recoverable by subtracting the run's start and
+                // masking to the run's width (total is always a power of
+                // two, or 0 meaning "the donor's own range is the only
+                // thing excluded, so every remaining uint64_t value is
+                // fair game and natural 64-bit wraparound already is mod
+                // 2^64") - one subtraction and one AND, rather than
+                // walking every alternative's sentinel one equality test
+                // at a time via match_sentinel<I>. niche/total/mask stay
+                // local `constexpr let`s (not a helper's own parameter) so
+                // this arithmetic is guaranteed to fold at compile time
+                // rather than merely hoping the compiler inlines it.
+                if constexpr (sizeof...(Ts) <= dispatch_switch_cap) {
+                    constexpr let total = total_patterns(niche.width);
+                    constexpr let mask = total == 0 ? ~std::uint64_t{0} : (total - 1);
+                    let rank = (tag - niche.valid_end - 1) & mask;
+                    return self->rank_to_index_switch(rank);
+                } else {
+                    return self->template match_sentinel<0>(tag);
+                }
             }
         }
 
@@ -721,6 +848,88 @@ namespace niches {
                 return tag == non_donor_sentinel<I>() ? I
                                                       : self->template match_sentinel<I + 1>(tag);
             }
+        }
+
+        // rank -> real Ts... index, precomputed once at compile time:
+        // rank 0 is the first alternative that isn't the donor, rank 1 is
+        // the second, and so on (skipping the donor's own slot, which
+        // never gets a sentinel of its own).
+        static constexpr fn build_rank_table() -> std::array<std::size_t, sizeof...(Ts)> {
+            std::array<std::size_t, sizeof...(Ts)> table{};
+            std::size_t rank = 0;
+            for (std::size_t i = 0; i < sizeof...(Ts); ++i) {
+                if (i != Layout::donor) {
+                    table[rank] = i;
+                    ++rank;
+                }
+            }
+            return table;
+        }
+
+        // Resolves rank -> real index via a genuine switch whose case
+        // bodies return build_rank_table()[I] for literal I - a value
+        // that's folded to a compile-time constant at each case, not
+        // loaded from the table at runtime. That distinction matters: an
+        // earlier prototype that did a runtime `rank_table[rank]` array
+        // load added a real, measured extra indirection for the common
+        // case of a Variant with only one non-donor alternative (e.g.
+        // Option<T>) - confirmed via -O2 disassembly - where there's
+        // nothing to actually disambiguate. Switching to compile-time-
+        // folded literals per case lets the compiler collapse that trivial
+        // case down to a single unconditional return (no table load at
+        // all), while still leaving it free to synthesize a jump table
+        // once rank's range is dense and large enough to be worth it -
+        // confirmed, also via disassembly, to fuse into the exact same
+        // single jump table as match_dispatch_switch above for an 8-
+        // alternative Variant, going directly from rank to the correct
+        // payload computation with no intermediate materialized index at
+        // all.
+        fn rank_to_index_switch(std::uint64_t rank) const noexcept -> std::size_t {
+            constexpr let rank_table = build_rank_table();
+            constexpr let rank_count = sizeof...(Ts) - 1;
+#define NICHES_RANK_CASE(I)                                                                        \
+    case (I):                                                                                      \
+        if constexpr ((I) < rank_count) {                                                          \
+            return rank_table[(I) < rank_count ? (I) : 0];                                         \
+        } else {                                                                                   \
+            __builtin_unreachable();                                                               \
+        }
+            switch (rank) {
+                NICHES_RANK_CASE(0)
+                NICHES_RANK_CASE(1)
+                NICHES_RANK_CASE(2)
+                NICHES_RANK_CASE(3)
+                NICHES_RANK_CASE(4)
+                NICHES_RANK_CASE(5)
+                NICHES_RANK_CASE(6)
+                NICHES_RANK_CASE(7)
+                NICHES_RANK_CASE(8)
+                NICHES_RANK_CASE(9)
+                NICHES_RANK_CASE(10)
+                NICHES_RANK_CASE(11)
+                NICHES_RANK_CASE(12)
+                NICHES_RANK_CASE(13)
+                NICHES_RANK_CASE(14)
+                NICHES_RANK_CASE(15)
+                NICHES_RANK_CASE(16)
+                NICHES_RANK_CASE(17)
+                NICHES_RANK_CASE(18)
+                NICHES_RANK_CASE(19)
+                NICHES_RANK_CASE(20)
+                NICHES_RANK_CASE(21)
+                NICHES_RANK_CASE(22)
+                NICHES_RANK_CASE(23)
+                NICHES_RANK_CASE(24)
+                NICHES_RANK_CASE(25)
+                NICHES_RANK_CASE(26)
+                NICHES_RANK_CASE(27)
+                NICHES_RANK_CASE(28)
+                NICHES_RANK_CASE(29)
+                NICHES_RANK_CASE(30)
+                NICHES_RANK_CASE(31)
+            }
+#undef NICHES_RANK_CASE
+            __builtin_unreachable();
         }
 
         fn move_construct_from(Variant& other) noexcept -> void {
