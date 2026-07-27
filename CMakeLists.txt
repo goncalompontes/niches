@@ -57,6 +57,7 @@ unset(CMAKE_POLICY_VERSION_MINIMUM)
 add_executable(niches_test
         tests/main.cpp
         tests/niches_test.cpp
+        tests/option_test.cpp
 )
 
 target_compile_options(niches_test

@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "niches/option.hpp"
 #include "niches/range.hpp"
 
 #pragma push_macro("let")
