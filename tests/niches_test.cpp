@@ -1186,6 +1186,103 @@ TEST_CASE("Variant<Ts...>::create noexcept honestly reflects both T's own constr
     CHECK(true);
 }
 
+TEST_CASE("Variant<Ts...>::emplace<T> rebuilds the same alternative in place, forwarding "
+          "arbitrary constructor arguments") {
+    struct Point {
+        int x, y;
+        Point(int x_, int y_) : x(x_), y(y_) {
+        }
+    };
+    using V = niches::Variant<Point, bool>;
+    auto v = V::create<Point>(3, 4);
+    auto& ref = v.emplace<Point>(5, 6);
+    CHECK(v.holds<Point>());
+    CHECK(ref.x == 5);
+    CHECK(ref.y == 6);
+    v.if_let<Point>([](Point& p) {
+        CHECK(p.x == 5);
+        CHECK(p.y == 6);
+    });
+}
+
+TEST_CASE("Variant<Ts...>::emplace<T> switches to a different alternative, destroying the old "
+          "value exactly once and never touching the new one") {
+    using V = niches::Variant<TrackBool, TrackInt>;
+    auto v = V::create<TrackBool>(TrackBool(true));
+    TrackInt::int_destroyed = 0;
+    TrackBool::bool_destroyed = 0;
+
+    v.emplace<TrackInt>(TrackInt(42));
+    CHECK(TrackBool::bool_destroyed == 1);
+    // Exactly one, not zero: the call-site temporary TrackInt(42) is
+    // itself destroyed once it's been moved into storage - only a
+    // *second* destroy here would indicate the newly emplaced value
+    // was wrongly destroyed too.
+    CHECK(TrackInt::int_destroyed == 1);
+    CHECK(v.holds<TrackInt>());
+    v.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 42); });
+}
+
+TEST_CASE("Variant<Ts...>::emplace<T> works identically through niche-optimized storage, "
+          "switching between the donor and a non-donor alternative") {
+    using V = niches::Variant<BigWithNiche, SmallAlt>;
+    static_assert(V::is_niche_optimized);
+    auto v = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    v.emplace<SmallAlt>(SmallAlt{9});
+    CHECK(v.holds<SmallAlt>());
+    v.if_let<SmallAlt>([](SmallAlt& s) { CHECK(s.x == 9); });
+
+    v.emplace<BigWithNiche>(BigWithNiche{3.0, 4.0, false});
+    CHECK(v.holds<BigWithNiche>());
+    v.if_let<BigWithNiche>([](BigWithNiche& b) {
+        CHECK(b.a == doctest::Approx(3.0));
+        CHECK(b.flag == false);
+    });
+}
+
+TEST_CASE("Variant<Ts...>::emplace<T> on a reference alternative rebinds to the new referent, "
+          "without touching the old one") {
+    using V = niches::Variant<int&, bool>;
+    int a = 1;
+    int b = 2;
+    auto v = V::create<int&>(a);
+    auto& ref = v.emplace<int&>(b);
+    CHECK(&ref == &b);
+    v.if_let<int&>([&](int& r) { CHECK(&r == &b); });
+    CHECK(a == 1); // untouched - emplace never wrote through the old referent
+}
+
+TEST_CASE("Variant<Ts...>::emplace<T> stays exception-safe when T's constructor throws, "
+          "leaving the Variant valueless rather than pointing at the just-destroyed old value") {
+    struct Thrower {
+        int* ptr = nullptr;
+        explicit Thrower(bool should_throw) {
+            if (should_throw) {
+                throw std::runtime_error("boom");
+            }
+            ptr = new int[4];
+        }
+        Thrower(Thrower&& other) noexcept(false) : ptr(other.ptr) {
+            other.ptr = nullptr;
+        }
+        ~Thrower() {
+            delete[] ptr;
+        }
+    };
+    using V = niches::Variant<bool, Thrower>;
+    static_assert(V::Layout::needs_valueless);
+
+    auto v = V::create<bool>(true);
+    CHECK_THROWS_AS(v.emplace<Thrower>(true), std::runtime_error);
+    CHECK(v.valueless_by_exception());
+    CHECK(v.index() == niches::variant_npos);
+
+    // Still usable afterward.
+    v.emplace<bool>(false);
+    CHECK(!v.valueless_by_exception());
+    CHECK(v.holds<bool>());
+}
+
 TEST_CASE("Variant<Ts...> holds a T& alternative, preserving referent identity through get() and "
           "move") {
     using V = niches::Variant<int&, double>;

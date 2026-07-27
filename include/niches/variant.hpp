@@ -530,6 +530,53 @@ namespace niches {
             *self = std::move(tmp);
         }
 
+        // Replaces the active alternative in place, possibly switching to
+        // a different T entirely - unlike `*self = create<T>(args...)`,
+        // this never builds a whole extra Variant just to move-assign it
+        // in: construct<T> below writes directly into self->storage_, so
+        // the only bytes touched are the old payload's (destroy) and the
+        // new one's (construct), not the full storage_size in between.
+        // Matters when Ts... has a large alternative and switching types
+        // happens somewhere hot - for small/cheap alternatives the two
+        // approaches are equivalent modulo an elided move.
+        //
+        // Old value is destroyed first, then (when needs_valueless) self
+        // is marked valueless before attempting construction - exactly
+        // the same ordering operator=(Variant&&) uses and for the same
+        // reason: the old value is gone either way at that point, so it's
+        // always a safe state to be in, and it closes the same throw-
+        // during-construction window construct<T>'s own tiers already
+        // guard from the other side.
+        template <typename T, typename... Args>
+            requires(!std::is_reference_v<T>)
+        fn emplace(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...> &&
+                                            (std::is_nothrow_move_constructible_v<Ts> && ...))
+            -> T& {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            self->destroy();
+            if constexpr (Layout::needs_valueless) {
+                self->mark_valueless();
+            }
+            self->template construct<T>(std::forward<Args>(args)...);
+            return self->template payload_ref<index_of_v<T, Ts...>>();
+        }
+
+        // Reference-alternative counterpart, same reasoning as create<T>'s
+        // own reference overload: rebinds to a new referent rather than
+        // constructing anything, so there's no throw window to guard
+        // here regardless of needs_valueless.
+        template <typename T>
+            requires std::is_reference_v<T>
+        fn emplace(T referent) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...)) -> T {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            self->destroy();
+            if constexpr (Layout::needs_valueless) {
+                self->mark_valueless();
+            }
+            self->template construct<T>(std::forward<T>(referent));
+            return self->template payload_ref<index_of_v<T, Ts...>>();
+        }
+
         // Requires every alternative to support == (an ad-hoc concept
         // check rather than std::equality_comparable, which also demands
         // != and a handful of other things this doesn't need) - mirrors
