@@ -191,6 +191,25 @@ namespace niches {
     template <typename T> using MatchArg = T&;
     template <typename T> using ConstMatchArg = const T&;
 
+    // What match()/if_let() closures receive when called on an rvalue
+    // Variant (match() &&, e.g. std::move(v).match(...)): T&& for a
+    // plain value alternative, so the closure can genuinely move it out
+    // of storage - but NOT for a reference-typed alternative (T = U& or
+    // U&&), which stays MatchArg<T> (the same plain lvalue the &/const&
+    // overloads already hand back). A reference alternative was never
+    // owned by the Variant to begin with (just a pointer to an external
+    // referent), so the Variant's own rvalue-ness doesn't make moving it
+    // meaningful - and mechanically it CAN'T be moved through this path
+    // anyway: payload_ref() always yields an lvalue (dereferencing a
+    // pointer is always an lvalue) regardless of T's own reference-ness,
+    // so passing it unmoved is the only expression that can actually
+    // bind to whatever type is chosen here. Deliberately NOT plain T&&
+    // for every T: T=U&& would collapse to U&& (both rvalue), and a
+    // closure declared to take U&& could never bind to that still-lvalue
+    // expression - confirmed empirically before relying on this.
+    template <typename T>
+    using RvalueMatchArg = std::conditional_t<std::is_reference_v<T>, MatchArg<T>, T&&>;
+
     // A general tagged union over Ts..., correct for any combination of
     // alternative types. When VariantLayout<Ts...>::niche_optimizable is
     // true, storage drops its discriminant field entirely and reuses the
@@ -373,6 +392,29 @@ namespace niches {
             return self->template match_dispatch<0>(ovl, self->active_index());
         }
 
+        // Rvalue-qualified: for std::move(v).match(...) or a temporary
+        // Variant, a plain value alternative's closure gets T&& (a
+        // genuine move out of storage) - see RvalueMatchArg's own
+        // comment for why a reference alternative deliberately does NOT
+        // get moved here.
+        template <typename... Fns>
+        fn match(Fns&&... fns) && noexcept(
+            (std::is_nothrow_invocable_v<detail::Overloaded<std::decay_t<Fns>...>&,
+                                         RvalueMatchArg<Ts>> &&
+             ...))
+            -> std::invoke_result_t<detail::Overloaded<std::decay_t<Fns>...>&,
+                                    RvalueMatchArg<std::tuple_element_t<0, std::tuple<Ts...>>>> {
+            detail::Overloaded ovl{std::forward<Fns>(fns)...};
+            using R =
+                std::invoke_result_t<decltype(ovl)&,
+                                     RvalueMatchArg<std::tuple_element_t<0, std::tuple<Ts...>>>>;
+            static_assert(
+                (std::is_same_v<R, std::invoke_result_t<decltype(ovl)&, RvalueMatchArg<Ts>>> &&
+                 ...),
+                "match() closures must all return the same type");
+            return self->template match_dispatch_rvalue<0>(ovl, self->active_index());
+        }
+
         // Single-branch visitor: T is given explicitly, so unlike match()
         // there's no type-based dispatch ambiguity to resolve at all - it
         // disambiguates T/T&/T&& of the same underlying type exactly where
@@ -420,6 +462,33 @@ namespace niches {
                           "if_let()'s then_fn and else_fn must return the same type");
             if (self->template holds<T>()) {
                 return then_fn(self->template payload_ref<index_of_v<T, Ts...>>());
+            }
+            return else_fn();
+        }
+
+        // Rvalue-qualified, same RvalueMatchArg reasoning as match() &&:
+        // moves a plain value alternative out, leaves a reference
+        // alternative as the same lvalue the &/const& overloads use.
+        template <typename T, typename Fn>
+        fn if_let(Fn&& func) && noexcept(std::is_nothrow_invocable_v<Fn&, RvalueMatchArg<T>>)
+            -> void {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            if (self->template holds<T>()) {
+                self->template invoke_rvalue<T>(func);
+            }
+        }
+
+        template <typename T, typename ThenFn, typename ElseFn>
+        fn if_let(ThenFn&& then_fn, ElseFn&& else_fn) && noexcept(
+            std::is_nothrow_invocable_v<ThenFn&, RvalueMatchArg<T>> &&
+            std::is_nothrow_invocable_v<ElseFn&>)
+            -> std::invoke_result_t<ThenFn&, RvalueMatchArg<T>> {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            static_assert(std::is_same_v<std::invoke_result_t<ThenFn&, RvalueMatchArg<T>>,
+                                         std::invoke_result_t<ElseFn&>>,
+                          "if_let()'s then_fn and else_fn must return the same type");
+            if (self->template holds<T>()) {
+                return self->template invoke_rvalue<T>(then_fn);
             }
             return else_fn();
         }
@@ -547,6 +616,40 @@ namespace niches {
                 return self->template match_dispatch<I + 1>(ovl, active);
             } else {
                 return ovl(self->template payload_ref<I>());
+            }
+        }
+
+        // Rvalue-qualified dispatch for match() &&: same recursive shape
+        // as match_dispatch<I>, but conditionally moves the extracted
+        // payload out of storage - std::move() for a plain value
+        // alternative (payload_ref() yields an lvalue T&; std::move'ing
+        // it produces the T&& RvalueMatchArg<T> promises), left unmoved
+        // for a reference alternative (RvalueMatchArg<T> collapses to a
+        // plain lvalue there, and there's no ownership to move anyway).
+        template <std::size_t I, typename Ovl>
+        fn match_dispatch_rvalue(Ovl& ovl, std::size_t active) & -> decltype(auto) {
+            using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+            static_assert(std::is_invocable_v<Ovl&, RvalueMatchArg<T>>,
+                          "match() has no closure whose overload matches this alternative");
+            if constexpr (I + 1 < sizeof...(Ts)) {
+                if (active == I) {
+                    return self->template invoke_rvalue<T>(ovl);
+                }
+                return self->template match_dispatch_rvalue<I + 1>(ovl, active);
+            } else {
+                return self->template invoke_rvalue<T>(ovl);
+            }
+        }
+
+        // Shared by match_dispatch_rvalue<I> and if_let<T>() && - extracts
+        // alternative T's payload (T given explicitly, since if_let<T>()
+        // already knows it and match_dispatch_rvalue<I> can derive it from
+        // I) and invokes func with the correctly-moved-or-not argument.
+        template <typename T, typename Fn> fn invoke_rvalue(Fn& func) -> decltype(auto) {
+            if constexpr (std::is_reference_v<T>) {
+                return func(self->template payload_ref<index_of_v<T, Ts...>>());
+            } else {
+                return func(std::move(self->template payload_ref<index_of_v<T, Ts...>>()));
             }
         }
 

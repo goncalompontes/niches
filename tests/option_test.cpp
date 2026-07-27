@@ -255,3 +255,38 @@ TEST_CASE("Option<T>::if_some() with an else branch mirrors Rust's if-let-else, 
     auto r2 = none.if_some([](int& i) { return i + 1; }, [] { return -1; });
     CHECK(r2 == -1);
 }
+
+TEST_CASE("Option<T>::match() && moves a plain value T out of storage, both via std::move(opt) "
+          "and a temporary, and correctly no-ops on None") {
+    auto opt = niches::Option<MoveOnly>::create(42);
+    auto r = std::move(opt).match([](MoveOnly&& mo) { return MoveOnly(std::move(mo)).value; },
+                                  [] { return -1; });
+    CHECK(r == 42);
+
+    auto r2 = niches::Option<MoveOnly>::create(7).match([](MoveOnly&& mo) { return mo.value; },
+                                                        [] { return -1; });
+    CHECK(r2 == 7);
+
+    auto none = niches::Option<MoveOnly>::empty();
+    auto r3 = std::move(none).match([](MoveOnly&& mo) { return mo.value; }, [] { return -1; });
+    CHECK(r3 == -1);
+}
+
+TEST_CASE("Option<T&>::match() && leaves the reference unmoved - the same referent, since Option "
+          "never owned it") {
+    int x = 99;
+    auto opt = niches::Option<int&>::create(x);
+    auto r = std::move(opt).match([&](int& r) { return &r == &x ? 1 : 0; }, [] { return -1; });
+    CHECK(r == 1);
+}
+
+TEST_CASE("Option<T>::if_some() && moves a plain value T, with and without an else branch") {
+    auto opt = niches::Option<MoveOnly>::create(55);
+    int taken = -1;
+    std::move(opt).if_some([&](MoveOnly&& mo) { taken = mo.value; });
+    CHECK(taken == 55);
+
+    auto none = niches::Option<MoveOnly>::empty();
+    auto r = std::move(none).if_some([](MoveOnly&& mo) { return mo.value; }, [] { return -1; });
+    CHECK(r == -1);
+}

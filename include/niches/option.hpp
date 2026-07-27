@@ -139,7 +139,7 @@ namespace niches {
         }
 
         fn has_value() const noexcept -> bool {
-            return self->inner_.template holds<Some<T>>();
+            return self->inner.template holds<Some<T>>();
         }
 
         explicit operator bool() const noexcept {
@@ -155,45 +155,70 @@ namespace niches {
         // is unambiguous by arity alone, so there's nothing for
         // detail::Overloaded to resolve.
         template <typename SomeFn, typename NoneFn> fn match(SomeFn&& some_fn, NoneFn&& none_fn) & {
-            return self->inner_.match([&](Some<T>& s) { return some_fn(*s); },
-                                      [&](None&) { return none_fn(); });
+            return self->inner.match([&](Some<T>& s) { return some_fn(*s); },
+                                     [&](None&) { return none_fn(); });
         }
 
         template <typename SomeFn, typename NoneFn>
         fn match(SomeFn&& some_fn, NoneFn&& none_fn) const& {
-            return self->inner_.match([&](const Some<T>& s) { return some_fn(*s); },
-                                      [&](const None&) { return none_fn(); });
+            return self->inner.match([&](const Some<T>& s) { return some_fn(*s); },
+                                     [&](const None&) { return none_fn(); });
+        }
+
+        // Rvalue-qualified, for std::move(opt).match(...) or a temporary
+        // Option: some_fn gets T&& (a genuine move out of storage) for a
+        // plain value T, or the same lvalue T& the &/const& overloads use
+        // for a reference T - see move_payload()'s own comment for why.
+        template <typename SomeFn, typename NoneFn>
+        fn match(SomeFn&& some_fn, NoneFn&& none_fn) && {
+            return std::move(self->inner)
+                .match([&](Some<T>&& s) { return some_fn(move_payload(s)); },
+                       [&](None&&) { return none_fn(); });
         }
 
         // Single-branch visitor - Rust's `if let Some(x) = opt { ... }`.
         template <typename Fn> fn if_some(Fn&& func) & -> void {
-            self->inner_.template if_let<Some<T>>([&](Some<T>& s) { func(*s); });
+            self->inner.template if_let<Some<T>>([&](Some<T>& s) { func(*s); });
         }
 
         template <typename Fn> fn if_some(Fn&& func) const& -> void {
-            self->inner_.template if_let<Some<T>>([&](const Some<T>& s) { func(*s); });
+            self->inner.template if_let<Some<T>>([&](const Some<T>& s) { func(*s); });
+        }
+
+        // Rvalue-qualified - same move_payload() reasoning as match() &&.
+        template <typename Fn> fn if_some(Fn&& func) && -> void {
+            std::move(self->inner).template if_let<Some<T>>([&](Some<T>&& s) {
+                func(move_payload(s));
+            });
         }
 
         // `if let Some(x) = opt { ... } else { ... }` - unified return type
         // across both branches, same as Variant::if_let's then/else form.
         template <typename ThenFn, typename ElseFn>
         fn if_some(ThenFn&& then_fn, ElseFn&& else_fn) & {
-            return self->inner_.template if_let<Some<T>>([&](Some<T>& s) { return then_fn(*s); },
-                                                         std::forward<ElseFn>(else_fn));
+            return self->inner.template if_let<Some<T>>([&](Some<T>& s) { return then_fn(*s); },
+                                                        std::forward<ElseFn>(else_fn));
         }
 
         template <typename ThenFn, typename ElseFn>
         fn if_some(ThenFn&& then_fn, ElseFn&& else_fn) const& {
-            return self->inner_.template if_let<Some<T>>(
+            return self->inner.template if_let<Some<T>>(
                 [&](const Some<T>& s) { return then_fn(*s); }, std::forward<ElseFn>(else_fn));
         }
 
+        template <typename ThenFn, typename ElseFn>
+        fn if_some(ThenFn&& then_fn, ElseFn&& else_fn) && {
+            return std::move(self->inner)
+                .template if_let<Some<T>>([&](Some<T>&& s) { return then_fn(move_payload(s)); },
+                                          std::forward<ElseFn>(else_fn));
+        }
+
         Option(Option&& other) noexcept(std::is_nothrow_move_constructible_v<Inner>)
-            : inner_(std::move(other.inner_)) {
+            : inner(std::move(other.inner)) {
         }
 
         fn operator=(Option&& other) noexcept(std::is_nothrow_move_assignable_v<Inner>)->Option& {
-            self->inner_ = std::move(other.inner_);
+            self->inner = std::move(other.inner);
             return *self;
         }
 
@@ -208,7 +233,7 @@ namespace niches {
         // is_reference_v<T> needed here.
         Option(const Option& other)
             requires std::is_copy_constructible_v<T>
-            : inner_(other.inner_.match(
+            : inner(other.inner.match(
                   [](const Some<T>& s) { return Inner::template create<Some<T>>(*s); },
                   [](const None&) { return Inner::template create<None>(); })) {
         }
@@ -218,7 +243,7 @@ namespace niches {
             requires std::is_copy_constructible_v<T>
         {
             if (self != &other) {
-                self->inner_ = other.inner_.match(
+                self->inner = other.inner.match(
                     [](const Some<T>& s) { return Inner::template create<Some<T>>(*s); },
                     [](const None&) { return Inner::template create<None>(); });
             }
@@ -226,11 +251,25 @@ namespace niches {
         }
 
         private:
-        explicit Option(Inner inner) noexcept(std::is_nothrow_move_constructible_v<Inner>)
-            : inner_(std::move(inner)) {
+        // Correctly-qualified access to an already-moved-out Some<T>&&'s
+        // payload for the && overloads above: std::move'd for a plain
+        // value T, mirroring Variant::invoke_rvalue - left as the same
+        // lvalue the &/const& overloads use for a reference T, since
+        // there's no ownership to move for a referent Option never owned
+        // in the first place.
+        static fn move_payload(Some<T>& s) -> decltype(auto) {
+            if constexpr (std::is_reference_v<T>) {
+                return *s;
+            } else {
+                return std::move(*s);
+            }
         }
 
-        Inner inner_;
+        explicit Option(Inner inner) noexcept(std::is_nothrow_move_constructible_v<Inner>)
+            : inner(std::move(inner)) {
+        }
+
+        Inner inner;
     };
 
     // A pure forward: Niche<Variant<Some<T>, None>> already computes the

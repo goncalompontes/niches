@@ -1226,3 +1226,65 @@ TEST_CASE("Variant<Ts...>::match() correctly dispatches to a reference-typed alt
     auto cr = cv.match([](const int& i) { return i; }, [](const Custom&) { return -1; });
     CHECK(cr == 41);
 }
+
+TEST_CASE("Variant<Ts...>::match() && moves a plain value alternative out of storage, both via "
+          "std::move(v) and a temporary") {
+    struct MoveTracker {
+        int id;
+        bool moved_from = false;
+        explicit MoveTracker(int id_) : id(id_) {
+        }
+        MoveTracker(const MoveTracker&) = default;
+        MoveTracker(MoveTracker&& other) noexcept : id(other.id) {
+            other.moved_from = true;
+        }
+    };
+    using V = niches::Variant<MoveTracker, Custom>;
+
+    auto v = V::create<MoveTracker>(42);
+    auto id = std::move(v).match(
+        [](MoveTracker&& mt) {
+            MoveTracker taken = std::move(mt);
+            return taken.id;
+        },
+        [](Custom&&) { return -1; });
+    CHECK(id == 42);
+    v.match([](MoveTracker& mt) { CHECK(mt.moved_from); }, [](Custom&) {});
+
+    auto id2 = V::create<MoveTracker>(7).match([](MoveTracker&& mt) { return mt.id; },
+                                               [](Custom&&) { return -1; });
+    CHECK(id2 == 7);
+}
+
+TEST_CASE("Variant<Ts...>::match() && leaves a reference-typed alternative as the same lvalue "
+          "the &/const& overloads use - there's no ownership to move for a referent the Variant "
+          "never owned") {
+    using V = niches::Variant<int&, double>;
+    int x = 99;
+    auto v = V::create<int&>(x);
+    auto r =
+        std::move(v).match([&](int& r) { return &r == &x ? 1 : 0; }, [](double&&) { return -1; });
+    CHECK(r == 1);
+}
+
+TEST_CASE("Variant<Ts...>::if_let<T>() && moves a plain value alternative, with and without an "
+          "else branch") {
+    struct MoveTracker {
+        int id;
+        explicit MoveTracker(int id_) : id(id_) {
+        }
+        MoveTracker(const MoveTracker&) = default;
+        MoveTracker(MoveTracker&&) = default;
+    };
+    using V = niches::Variant<MoveTracker, bool>;
+
+    auto v1 = V::create<MoveTracker>(55);
+    int taken = -1;
+    std::move(v1).if_let<MoveTracker>([&](MoveTracker&& mt) { taken = mt.id; });
+    CHECK(taken == 55);
+
+    auto v2 = V::create<bool>(true);
+    auto r = std::move(v2).if_let<MoveTracker>([](MoveTracker&& mt) { return mt.id; },
+                                               [] { return -1; });
+    CHECK(r == -1);
+}
