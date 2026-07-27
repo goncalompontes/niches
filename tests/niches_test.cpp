@@ -1194,21 +1194,37 @@ TEST_CASE("Variant<Ts...>::match() dispatches via overload-set resolution: a typ
     auto r1 = v1.match([](Custom& c) { return c.a; }, [](auto&) { return -1; });
     CHECK(r1 == 7);
 
-    // the catch-all handles int here - its body must stay well-formed for
-    // BOTH the mutable and const-qualified argument of every alternative
-    // (see match()'s own doc comment), so it's guarded with if constexpr
-    // rather than unconditionally casting to int (which would fail to
-    // compile once instantiated against Custom).
+    // the catch-all handles int here, and can freely mutate through it -
+    // match()'s deducing-this dispatch only ever instantiates a closure
+    // against the one Self the actual call site has, so there's no need to
+    // guard against also being instantiated with a const-qualified
+    // argument (see match()'s own doc comment for the &/const&/&& overload
+    // trio this replaced, which did have that problem).
     auto v2 = V::create<int>(9);
-    auto r2 = v2.match([](Custom&) { return -1; },
-                       [](auto& x) {
-                           if constexpr (std::is_arithmetic_v<std::decay_t<decltype(x)>>) {
-                               return int(x) * 10;
-                           } else {
-                               return -1;
-                           }
-                       });
+    auto r2 = v2.match([](Custom&) { return -1; }, [](auto& x) { return int(x *= 10); });
     CHECK(r2 == 90);
+    CHECK(v2.match([](Custom&) { return -1; }, [](int& x) { return x; }) == 90);
+}
+
+TEST_CASE("Variant<Ts...>::match() and if_let<T>()'s then/else form accept a mutating generic "
+          "closure on a mutable Variant - confirming the &/const& sharp edge documented on "
+          "match() is actually fixed, not just worked around") {
+    using V = niches::Variant<Custom, int>;
+    auto v = V::create<int>(9);
+
+    auto r1 = v.match([](Custom&) { return -1; }, [](auto& x) {
+        x += 1;
+        return x;
+    });
+    CHECK(r1 == 10);
+    CHECK(v.if_let<int>([](int& x) { return x; }, [] { return -1; }) == 10);
+
+    auto r2 = v.if_let<int>([](auto& x) {
+        x += 1;
+        return x;
+    }, [] { return -1; });
+    CHECK(r2 == 11);
+    CHECK(v.if_let<int>([](int& x) { return x; }, [] { return -1; }) == 11);
 }
 
 TEST_CASE("Variant<Ts...>::match() correctly dispatches to a reference-typed alternative") {
