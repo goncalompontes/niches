@@ -261,43 +261,55 @@ namespace niches {
             return self->active_index() == index_of_v<T, Ts...>;
         }
 
-        // For a reference-typed T, the stored payload is a pointer to the
-        // referent (see construct()); dereferencing it twice recovers the
-        // referent. The return type needs no special handling for this
-        // case: T& with T = U& collapses to U& via ordinary reference-
-        // collapsing rules, matching what the reference branch below
-        // actually produces.
-        template <typename T> fn get() & noexcept -> T& {
+        // Returns Option<T&> instead of asserting-then-UB-in-release on
+        // the wrong alternative: the caller now gets to decide, not this
+        // function. For a reference-typed T, the stored payload is a
+        // pointer to the referent (see construct()); dereferencing it
+        // twice recovers the referent. Option<T&>'s own template argument
+        // needs no special handling for T already being a reference: T&
+        // with T = U& collapses to U& via ordinary reference-collapsing
+        // rules before Option<T&> is even formed, so this always
+        // instantiates the Option<T&> reference specialization with the
+        // correct, already-collapsed referent type.
+        template <typename T> fn get() & noexcept -> Option<T&> {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            assert(self->template holds<T>());
+            if (!self->template holds<T>()) {
+                return Option<T&>::empty();
+            }
             constexpr let offset = payload_offset<index_of_v<T, Ts...>>();
             if constexpr (std::is_reference_v<T>) {
                 using Referent = std::remove_reference_t<T>;
-                return **std::launder(reinterpret_cast<Referent**>(&self->storage_[offset]));
+                return Option<T&>::create(
+                    **std::launder(reinterpret_cast<Referent**>(&self->storage_[offset])));
             } else {
-                return *std::launder(reinterpret_cast<T*>(&self->storage_[offset]));
+                return Option<T&>::create(
+                    *std::launder(reinterpret_cast<T*>(&self->storage_[offset])));
             }
         }
 
         // const-qualification is irrelevant for a reference-typed T
         // specifically: const T& with T = U& also collapses to plain U&
         // (top-level const on an already-reference type is discarded, not
-        // combined into "reference to const"), so this overload returns
-        // the exact same type as the non-const one above for reference
-        // alternatives - calling get<U&>() on a const Variant still hands
+        // combined into "reference to const"), so Option<const T&> and
+        // Option<T&> above are the literal same type for a reference
+        // alternative - calling get<U&>() on a const Variant still hands
         // back a fully mutable U&, same as the non-const overload would.
         // That's standard, correct C++ (references don't inherit const
         // from their enclosing object the way pointers/values do), not a
         // bug here.
-        template <typename T> fn get() const& noexcept -> const T& {
+        template <typename T> fn get() const& noexcept -> Option<const T&> {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            assert(self->template holds<T>());
+            if (!self->template holds<T>()) {
+                return Option<const T&>::empty();
+            }
             constexpr let offset = payload_offset<index_of_v<T, Ts...>>();
             if constexpr (std::is_reference_v<T>) {
                 using Referent = std::remove_reference_t<T>;
-                return **std::launder(reinterpret_cast<Referent* const*>(&self->storage_[offset]));
+                return Option<const T&>::create(
+                    **std::launder(reinterpret_cast<Referent* const*>(&self->storage_[offset])));
             } else {
-                return *std::launder(reinterpret_cast<const T*>(&self->storage_[offset]));
+                return Option<const T&>::create(
+                    *std::launder(reinterpret_cast<const T*>(&self->storage_[offset])));
             }
         }
 
