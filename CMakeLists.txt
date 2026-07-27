@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 4.3)
 project(niches
         VERSION 0.1.0
         DESCRIPTION "A C++26 reflection-based niche-value library"
+        HOMEPAGE_URL "https://github.com/goncalompontes/niches"
         LANGUAGES CXX
 )
 

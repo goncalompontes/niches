@@ -105,7 +105,7 @@ what it does) is written inline next to it.
 include(FetchContent)
 FetchContent_Declare(
         niches
-        GIT_REPOSITORY https://github.com/<your-fork-or-org>/niches.git
+        GIT_REPOSITORY https://github.com/goncalompontes/niches.git
         GIT_TAG main # pin to a commit/tag in real use
 )
 FetchContent_MakeAvailable(niches)
