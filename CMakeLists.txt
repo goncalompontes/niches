@@ -39,6 +39,26 @@ target_include_directories(niches
 )
 
 # ---------------------------------------------------------------------------
+# Examples
+# ---------------------------------------------------------------------------
+
+foreach (example_name niche_basics variant_demo option_demo)
+    add_executable(niches_example_${example_name}
+            examples/${example_name}.cpp
+    )
+
+    target_compile_options(niches_example_${example_name}
+            PRIVATE
+            -freflection
+    )
+
+    target_link_libraries(niches_example_${example_name}
+            PRIVATE
+            niches
+    )
+endforeach ()
+
+# ---------------------------------------------------------------------------
 # Testing
 # ---------------------------------------------------------------------------
 
