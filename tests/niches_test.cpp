@@ -1582,13 +1582,16 @@ TEST_CASE("Variant<Ts...> mutation cycling correctly dispatches across four dist
     }
 }
 
-// match()/active_index() dispatch through two different mechanisms
-// depending on sizeof...(Ts): a real switch statement (confirmed via -O2
-// disassembly to let the compiler pick jump-table/bit-test/comparison-
-// tree lowering on its own, rather than an always-linear if-chain) up to
-// dispatch_switch_cap alternatives, and the original recursive if-chain
-// above it. Both paths must produce identical results - these tests
-// exercise each specifically.
+// match()/active_index() dispatch via a genuine switch statement -
+// confirmed via -O2 disassembly to let the compiler pick jump-
+// table/bit-test/comparison-tree lowering on its own, rather than an
+// always-linear if-chain - chunked in slices of dispatch_switch_chunk
+// alternatives (mirroring mpark/variant's own chunking) so there's no
+// hard cap on alternative count: a value that misses every case in one
+// chunk's switch falls through to the next chunk's switch instead of
+// degrading to a linear scan. These tests exercise both a single-chunk
+// (8-way) and a genuinely multi-chunk (70-way, spanning three chunks)
+// Variant.
 TEST_CASE("Variant<Ts...>::match() correctly dispatches every alternative of a genuinely "
           "divergent-shape 8-way niche-optimized Variant (the switch-based dispatch path)") {
     struct A {
@@ -1652,7 +1655,7 @@ TEST_CASE("Variant<Ts...>::match() correctly dispatches every alternative of a g
     CHECK(dispatch(vh) == 7);
 }
 
-namespace beyond_dispatch_cap {
+namespace beyond_one_chunk {
     // The donor must be the *largest* alternative (donor_index() picks by
     // sizeof, first on a tie) and must actually have a niche - so the
     // real, data-carrying type goes first and ties on sizeof with every
@@ -1667,22 +1670,26 @@ namespace beyond_dispatch_cap {
         bool v;
     };
     template <int N> struct Marker {};
-} // namespace beyond_dispatch_cap
+} // namespace beyond_one_chunk
 
-// 33 alternatives - one past dispatch_switch_cap - to exercise
-// match_dispatch<I>/match_sentinel<I>'s original recursive-chain
-// fallback, not the new switch-based path (which only handles up to
-// dispatch_switch_cap alternatives).
-TEST_CASE("Variant<Ts...>::match()/index() still dispatch correctly beyond "
-          "dispatch_switch_cap alternatives, via the original recursive-chain fallback") {
-    using namespace beyond_dispatch_cap;
-    using V =
-        niches::Variant<RealBool, Marker<0>, Marker<1>, Marker<2>, Marker<3>, Marker<4>, Marker<5>,
-                        Marker<6>, Marker<7>, Marker<8>, Marker<9>, Marker<10>, Marker<11>,
-                        Marker<12>, Marker<13>, Marker<14>, Marker<15>, Marker<16>, Marker<17>,
-                        Marker<18>, Marker<19>, Marker<20>, Marker<21>, Marker<22>, Marker<23>,
-                        Marker<24>, Marker<25>, Marker<26>, Marker<27>, Marker<28>, Marker<29>,
-                        Marker<30>, Marker<31>>;
+// 70 alternatives - spanning three dispatch_switch_chunk-wide slices
+// (0-31, 32-63, 64-68) - to exercise match_dispatch_switch/
+// rank_to_index_switch actually falling through from one chunk's switch
+// to the next, not just a single chunk's worth of cases.
+TEST_CASE("Variant<Ts...>::match()/index() correctly dispatch across multiple "
+          "dispatch_switch_chunk-wide slices for a 70-alternative Variant") {
+    using namespace beyond_one_chunk;
+    using V = niches::Variant<
+        RealBool, Marker<0>, Marker<1>, Marker<2>, Marker<3>, Marker<4>, Marker<5>, Marker<6>,
+        Marker<7>, Marker<8>, Marker<9>, Marker<10>, Marker<11>, Marker<12>, Marker<13>, Marker<14>,
+        Marker<15>, Marker<16>, Marker<17>, Marker<18>, Marker<19>, Marker<20>, Marker<21>,
+        Marker<22>, Marker<23>, Marker<24>, Marker<25>, Marker<26>, Marker<27>, Marker<28>,
+        Marker<29>, Marker<30>, Marker<31>, Marker<32>, Marker<33>, Marker<34>, Marker<35>,
+        Marker<36>, Marker<37>, Marker<38>, Marker<39>, Marker<40>, Marker<41>, Marker<42>,
+        Marker<43>, Marker<44>, Marker<45>, Marker<46>, Marker<47>, Marker<48>, Marker<49>,
+        Marker<50>, Marker<51>, Marker<52>, Marker<53>, Marker<54>, Marker<55>, Marker<56>,
+        Marker<57>, Marker<58>, Marker<59>, Marker<60>, Marker<61>, Marker<62>, Marker<63>,
+        Marker<64>, Marker<65>, Marker<66>, Marker<67>, Marker<68>>;
     CHECK(V::is_niche_optimized);
 
     auto v0 = V::create<RealBool>(RealBool{true});
@@ -1690,13 +1697,39 @@ TEST_CASE("Variant<Ts...>::match()/index() still dispatch correctly beyond "
     CHECK(v0.holds<RealBool>());
     v0.if_let<RealBool>([](RealBool& b) { CHECK(b.v); });
 
-    auto v17 = V::create<Marker<16>>(Marker<16>{});
-    CHECK(v17.index() == 17);
-    CHECK(v17.holds<Marker<16>>());
+    auto vm0 = V::create<Marker<0>>(Marker<0>{});
+    CHECK(vm0.index() == 1);
+    CHECK(vm0.holds<Marker<0>>());
+    auto vm1 = V::create<Marker<1>>(Marker<1>{});
+    CHECK(vm1.index() == 2);
+    CHECK(vm1.holds<Marker<1>>());
+    auto vm30 = V::create<Marker<30>>(Marker<30>{});
+    CHECK(vm30.index() == 31);
+    CHECK(vm30.holds<Marker<30>>());
+    auto vm31 = V::create<Marker<31>>(Marker<31>{});
+    CHECK(vm31.index() == 32);
+    CHECK(vm31.holds<Marker<31>>());
+    auto vm32 = V::create<Marker<32>>(Marker<32>{});
+    CHECK(vm32.index() == 33);
+    CHECK(vm32.holds<Marker<32>>());
+    auto vm33 = V::create<Marker<33>>(Marker<33>{});
+    CHECK(vm33.index() == 34);
+    CHECK(vm33.holds<Marker<33>>());
+    auto vm62 = V::create<Marker<62>>(Marker<62>{});
+    CHECK(vm62.index() == 63);
+    CHECK(vm62.holds<Marker<62>>());
+    auto vm63 = V::create<Marker<63>>(Marker<63>{});
+    CHECK(vm63.index() == 64);
+    CHECK(vm63.holds<Marker<63>>());
+    auto vm64 = V::create<Marker<64>>(Marker<64>{});
+    CHECK(vm64.index() == 65);
+    CHECK(vm64.holds<Marker<64>>());
+    auto vm68 = V::create<Marker<68>>(Marker<68>{});
+    CHECK(vm68.index() == 69);
+    CHECK(vm68.holds<Marker<68>>());
 
-    auto v32 = V::create<Marker<31>>(Marker<31>{});
-    CHECK(v32.index() == 32);
-    int last = v32.match(
+    auto vlast = V::create<Marker<68>>(Marker<68>{});
+    int last = vlast.match(
         [](RealBool&) { return -1; }, [](Marker<0>&) { return 0; }, [](Marker<1>&) { return 1; },
         [](Marker<2>&) { return 2; }, [](Marker<3>&) { return 3; }, [](Marker<4>&) { return 4; },
         [](Marker<5>&) { return 5; }, [](Marker<6>&) { return 6; }, [](Marker<7>&) { return 7; },
@@ -1711,6 +1744,48 @@ TEST_CASE("Variant<Ts...>::match()/index() still dispatch correctly beyond "
         [](Marker<25>&) { return 25; }, [](Marker<26>&) { return 26; },
         [](Marker<27>&) { return 27; }, [](Marker<28>&) { return 28; },
         [](Marker<29>&) { return 29; }, [](Marker<30>&) { return 30; },
-        [](Marker<31>&) { return 31; });
-    CHECK(last == 31);
+        [](Marker<31>&) { return 31; }, [](Marker<32>&) { return 32; },
+        [](Marker<33>&) { return 33; }, [](Marker<34>&) { return 34; },
+        [](Marker<35>&) { return 35; }, [](Marker<36>&) { return 36; },
+        [](Marker<37>&) { return 37; }, [](Marker<38>&) { return 38; },
+        [](Marker<39>&) { return 39; }, [](Marker<40>&) { return 40; },
+        [](Marker<41>&) { return 41; }, [](Marker<42>&) { return 42; },
+        [](Marker<43>&) { return 43; }, [](Marker<44>&) { return 44; },
+        [](Marker<45>&) { return 45; }, [](Marker<46>&) { return 46; },
+        [](Marker<47>&) { return 47; }, [](Marker<48>&) { return 48; },
+        [](Marker<49>&) { return 49; }, [](Marker<50>&) { return 50; },
+        [](Marker<51>&) { return 51; }, [](Marker<52>&) { return 52; },
+        [](Marker<53>&) { return 53; }, [](Marker<54>&) { return 54; },
+        [](Marker<55>&) { return 55; }, [](Marker<56>&) { return 56; },
+        [](Marker<57>&) { return 57; }, [](Marker<58>&) { return 58; },
+        [](Marker<59>&) { return 59; }, [](Marker<60>&) { return 60; },
+        [](Marker<61>&) { return 61; }, [](Marker<62>&) { return 62; },
+        [](Marker<63>&) { return 63; }, [](Marker<64>&) { return 64; },
+        [](Marker<65>&) { return 65; }, [](Marker<66>&) { return 66; },
+        [](Marker<67>&) { return 67; }, [](Marker<68>&) { return 68; });
+    CHECK(last == 68);
+
+    // move_construct_at/destroy_at are chunked the same way - exercise
+    // both the move constructor and move-assignment operator (which
+    // route through move_construct_at) across chunk-spanning source
+    // indices, not just construction/index() as above.
+    auto moved_from_chunk0 = V::create<Marker<5>>(Marker<5>{});
+    auto moved0 = std::move(moved_from_chunk0);
+    CHECK(moved0.index() == 6);
+    CHECK(moved0.holds<Marker<5>>());
+
+    auto moved_from_chunk1 = V::create<Marker<40>>(Marker<40>{});
+    auto moved1 = std::move(moved_from_chunk1);
+    CHECK(moved1.index() == 41);
+    CHECK(moved1.holds<Marker<40>>());
+
+    auto moved_from_chunk2 = V::create<Marker<66>>(Marker<66>{});
+    auto moved2 = std::move(moved_from_chunk2);
+    CHECK(moved2.index() == 67);
+    CHECK(moved2.holds<Marker<66>>());
+
+    auto assigned = V::create<RealBool>(RealBool{false});
+    assigned = std::move(moved2);
+    CHECK(assigned.index() == 67);
+    CHECK(assigned.holds<Marker<66>>());
 }
