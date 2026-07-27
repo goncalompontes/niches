@@ -1,6 +1,8 @@
 // A tour of niches::Option<T> - a niche-aware "maybe a T", built as a
-// peer to Variant rather than on top of it. Build and run this target
-// to see how compactly it can represent "value or nothing."
+// thin wrapper around Variant<Some<T>, None>. Build and run this target
+// to see how compactly it can represent "value or nothing," and how
+// match()/if_some() read it out without ever risking the assert-gated
+// escape hatch this library used to require.
 #include "niches/niches.hpp"
 
 #include <cstdio>
@@ -20,8 +22,8 @@ int main() {
 
     auto some = niches::Option<bool>::create(true);
     auto none = niches::Option<bool>::empty();
-    std::printf("  some.has_value() = %d, some.get() = %d\n", (int)some.has_value(),
-                (int)some.get());
+    some.if_some(
+        [](bool& b) { std::printf("  some.has_value() = 1, some's value = %d\n", (int)b); });
     std::printf("  none.has_value() = %d\n", (int)none.has_value());
 
     section("Option<int> falls back to a tagged bool - int has no niche of its own");
@@ -37,11 +39,26 @@ int main() {
     auto maybe_ref = niches::Option<int&>::create(x);
     std::printf("  sizeof(Option<int&>) = %zu, sizeof(void*) = %zu\n", sizeof(niches::Option<int&>),
                 sizeof(void*));
-    maybe_ref.get() = 99;
+    maybe_ref.if_some([](int& r) { r = 99; });
     std::printf("  x = %d (mutated through the Option's own reference)\n", x);
 
     auto no_ref = niches::Option<int&>::empty();
     std::printf("  no_ref.has_value() = %d\n", (int)no_ref.has_value());
+
+    section("match() reads Some/None with a closure for each, returning a unified value - the "
+            "primary, assert-free way to get a value out");
+    auto describe = [](niches::Option<int>& opt) {
+        return opt.match([](int& i) { return i; }, [] { return -1; });
+    };
+    auto some_int = niches::Option<int>::create(7);
+    auto none_int = niches::Option<int>::empty();
+    std::printf("  some_int.match(...) = %d, none_int.match(...) = %d\n", describe(some_int),
+                describe(none_int));
+
+    section("if_some() with an else branch mirrors Rust's `if let Some(x) = opt { ... } else { "
+            "... }`");
+    auto doubled = some_int.if_some([](int& i) { return i * 2; }, [] { return 0; });
+    std::printf("  some_int.if_some(double, else 0) = %d\n", doubled);
 
     section("try your own type here");
     // using MyOption = niches::Option<...>;

@@ -14,7 +14,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "niches/option.hpp"
 #include "niches/range.hpp"
 
 #pragma push_macro("let")
@@ -86,6 +85,21 @@ namespace niches {
     using StorageRepresentation =
         std::conditional_t<std::is_reference_v<T>, std::remove_reference_t<T>*, T>;
 
+    // How much room an alternative's payload actually needs when deciding
+    // whether it fits around a donor's niche field. An empty class type
+    // (e.g. None, or any other zero-sized marker) carries no data of its
+    // own once the niche/tag has already identified which alternative is
+    // active - but sizeof(T) is always at least 1 per the standard's "no
+    // two objects share an address" rule, which would wrongly report it
+    // as not fitting in storage that's otherwise fully consumed by the
+    // donor (e.g. Variant<Some<bool>, None>, where the donor's own single
+    // byte IS the entire storage_size). Treating an empty alternative as
+    // needing 0 bytes instead is what actually makes fits_around_niche's
+    // "fits before offset 0" check trivially true for it, matching that
+    // it truly occupies nothing.
+    template <typename T>
+    inline constexpr let effective_payload_size = std::is_empty_v<T> ? std::size_t{0} : sizeof(T);
+
     // Which of Ts... is the "donor": the largest by sizeof, first one found
     // on a tie - mirroring rustc's own primary heuristic of searching the
     // largest variant's fields for a usable niche, rather than an
@@ -122,7 +136,8 @@ namespace niches {
                 return all_others_fit<I + 1>(niche);
             } else {
                 using T = StorageRepresentation<std::tuple_element_t<I, std::tuple<Ts...>>>;
-                return fits_around_niche(sizeof(T), alignof(T), niche, storage_size) &&
+                return fits_around_niche(effective_payload_size<T>, alignof(T), niche,
+                                         storage_size) &&
                        all_others_fit<I + 1>(niche);
             }
         }
@@ -146,6 +161,35 @@ namespace niches {
                            std::conditional_t<(Count <= 65536), std::uint16_t,
                                               std::conditional_t<(Count <= (std::size_t{1} << 32)),
                                                                  std::uint32_t, std::uint64_t>>>;
+
+    // Implementation detail for match()'s overload-set dispatch (the
+    // classic "overloaded lambda" idiom): combines any number of callables
+    // into one type whose operator() overload set is the union of theirs,
+    // so ordinary C++ overload resolution picks whichever one best matches
+    // the alternative currently being visited (including preferring a
+    // specific-type lambda over a generic auto&-taking catch-all, when
+    // both are present).
+    namespace detail {
+        template <typename... Fns> struct Overloaded : Fns... {
+            using Fns::operator()...;
+        };
+        template <typename... Fns> Overloaded(Fns...) -> Overloaded<Fns...>;
+    } // namespace detail
+
+    // The type match()/if_let() closures receive for alternative T: plain
+    // T& (and const T&), relying on ordinary reference-collapsing rather
+    // than an explicit is_reference_v branch - deliberately NOT written as
+    // conditional_t<is_reference_v<T>, T, T&>, which looks equivalent but
+    // is wrong for T = U&&: T& there would need to collapse U&& & to U&
+    // (a plain T& already does this correctly), whereas the conditional's
+    // "T itself when already a reference" branch would wrongly hand back
+    // U&& - but payload_ref() always yields an lvalue (dereferencing a
+    // pointer is always an lvalue), so a closure parameter typed U&&
+    // could never even bind to it. Mirrors how get<T>() used to collapse
+    // reference-typed alternatives before it was removed in favor of
+    // match()/if_let().
+    template <typename T> using MatchArg = T&;
+    template <typename T> using ConstMatchArg = const T&;
 
     // A general tagged union over Ts..., correct for any combination of
     // alternative types. When VariantLayout<Ts...>::niche_optimizable is
@@ -261,56 +305,123 @@ namespace niches {
             return self->active_index() == index_of_v<T, Ts...>;
         }
 
-        // Returns Option<T&> instead of asserting-then-UB-in-release on
-        // the wrong alternative: the caller now gets to decide, not this
-        // function. For a reference-typed T, the stored payload is a
-        // pointer to the referent (see construct()); dereferencing it
-        // twice recovers the referent. Option<T&>'s own template argument
-        // needs no special handling for T already being a reference: T&
-        // with T = U& collapses to U& via ordinary reference-collapsing
-        // rules before Option<T&> is even formed, so this always
-        // instantiates the Option<T&> reference specialization with the
-        // correct, already-collapsed referent type.
-        template <typename T> fn get() & noexcept -> Option<T&> {
+        // Exhaustive visitor dispatch, std::visit-style: pass any number of
+        // closures, combined into one overload set (detail::Overloaded) so
+        // ordinary overload resolution picks whichever one matches the
+        // alternative that's actually active (a generic auto&-taking
+        // lambda works as a catch-all). Every closure must return the
+        // exact same type - that becomes match()'s own return type - and
+        // every alternative must be covered by some closure, both checked
+        // by static_assert below rather than left as a raw, hard-to-read
+        // template-instantiation failure.
+        //
+        // Second confirmed subtlety: this & overload and the const&
+        // overload right below it are both viable candidates whenever
+        // match() is called on a mutable (non-const) Variant - a non-const
+        // lvalue can bind to a const&-qualified member just as well as a
+        // &-qualified one, so the compiler evaluates BOTH overloads'
+        // return types (needed to rank them) before the ref-qualifier tie-
+        // break picks this one. Evaluating a computed return type means
+        // instantiating every closure's body against ConstMatchArg<Ts> too
+        // - so a generic/auto-typed closure passed to match() must compile
+        // for both the mutable and const argument type of every
+        // alternative, even on a call that only ever uses the & overload.
+        // (Calling match() on a genuinely const Variant doesn't have the
+        // reverse problem: a const lvalue simply isn't a viable argument
+        // for a &-only-qualified member at all, so only the const&
+        // overload's return type gets evaluated there.)
+        //
+        // Real, confirmed limitation: if Ts... mixes T, T&, and/or T&& of
+        // the same underlying T as distinct alternatives (legal - they're
+        // different types per AllDistinct), match() cannot give them
+        // separate closures. Dereferencing a pointer is always an lvalue
+        // regardless of the alternative's own declared reference-ness, so
+        // all three present the identical MatchArg<T> argument at the call
+        // site, and detail::Overloaded ends up with two identical-
+        // signature operator()s - a hard, loud, ambiguous-call compile
+        // error (confirmed empirically - not a silent-miscall risk). Use
+        // if_let<T> instead for that scenario; it disambiguates by exact
+        // type, not by argument shape.
+        template <typename... Fns>
+        fn match(Fns&&... fns) & noexcept(
+            (std::is_nothrow_invocable_v<detail::Overloaded<std::decay_t<Fns>...>&, MatchArg<Ts>> &&
+             ...)) -> std::invoke_result_t<detail::Overloaded<std::decay_t<Fns>...>&,
+                                           MatchArg<std::tuple_element_t<0, std::tuple<Ts...>>>> {
+            detail::Overloaded ovl{std::forward<Fns>(fns)...};
+            using R = std::invoke_result_t<decltype(ovl)&,
+                                           MatchArg<std::tuple_element_t<0, std::tuple<Ts...>>>>;
+            static_assert(
+                (std::is_same_v<R, std::invoke_result_t<decltype(ovl)&, MatchArg<Ts>>> && ...),
+                "match() closures must all return the same type");
+            return self->template match_dispatch<0>(ovl, self->active_index());
+        }
+
+        template <typename... Fns>
+        fn match(Fns&&... fns) const& noexcept(
+            (std::is_nothrow_invocable_v<detail::Overloaded<std::decay_t<Fns>...>&,
+                                         ConstMatchArg<Ts>> &&
+             ...))
+            -> std::invoke_result_t<detail::Overloaded<std::decay_t<Fns>...>&,
+                                    ConstMatchArg<std::tuple_element_t<0, std::tuple<Ts...>>>> {
+            detail::Overloaded ovl{std::forward<Fns>(fns)...};
+            using R =
+                std::invoke_result_t<decltype(ovl)&,
+                                     ConstMatchArg<std::tuple_element_t<0, std::tuple<Ts...>>>>;
+            static_assert(
+                (std::is_same_v<R, std::invoke_result_t<decltype(ovl)&, ConstMatchArg<Ts>>> && ...),
+                "match() closures must all return the same type");
+            return self->template match_dispatch<0>(ovl, self->active_index());
+        }
+
+        // Single-branch visitor: T is given explicitly, so unlike match()
+        // there's no type-based dispatch ambiguity to resolve at all - it
+        // disambiguates T/T&/T&& of the same underlying type exactly where
+        // match()'s overload-set approach can't.
+        template <typename T, typename Fn>
+        fn if_let(Fn&& func) & noexcept(std::is_nothrow_invocable_v<Fn&, MatchArg<T>>) -> void {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            if (!self->template holds<T>()) {
-                return Option<T&>::empty();
-            }
-            constexpr let offset = payload_offset<index_of_v<T, Ts...>>();
-            if constexpr (std::is_reference_v<T>) {
-                using Referent = std::remove_reference_t<T>;
-                return Option<T&>::create(
-                    **std::launder(reinterpret_cast<Referent**>(&self->storage_[offset])));
-            } else {
-                return Option<T&>::create(
-                    *std::launder(reinterpret_cast<T*>(&self->storage_[offset])));
+            if (self->template holds<T>()) {
+                func(self->template payload_ref<index_of_v<T, Ts...>>());
             }
         }
 
-        // const-qualification is irrelevant for a reference-typed T
-        // specifically: const T& with T = U& also collapses to plain U&
-        // (top-level const on an already-reference type is discarded, not
-        // combined into "reference to const"), so Option<const T&> and
-        // Option<T&> above are the literal same type for a reference
-        // alternative - calling get<U&>() on a const Variant still hands
-        // back a fully mutable U&, same as the non-const overload would.
-        // That's standard, correct C++ (references don't inherit const
-        // from their enclosing object the way pointers/values do), not a
-        // bug here.
-        template <typename T> fn get() const& noexcept -> Option<const T&> {
+        template <typename T, typename Fn>
+        fn if_let(Fn&& func) const& noexcept(std::is_nothrow_invocable_v<Fn&, ConstMatchArg<T>>)
+            -> void {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            if (!self->template holds<T>()) {
-                return Option<const T&>::empty();
+            if (self->template holds<T>()) {
+                func(self->template payload_ref<index_of_v<T, Ts...>>());
             }
-            constexpr let offset = payload_offset<index_of_v<T, Ts...>>();
-            if constexpr (std::is_reference_v<T>) {
-                using Referent = std::remove_reference_t<T>;
-                return Option<const T&>::create(
-                    **std::launder(reinterpret_cast<Referent* const*>(&self->storage_[offset])));
-            } else {
-                return Option<const T&>::create(
-                    *std::launder(reinterpret_cast<const T*>(&self->storage_[offset])));
+        }
+
+        template <typename T, typename ThenFn, typename ElseFn>
+        fn if_let(ThenFn&& then_fn,
+                  ElseFn&& else_fn) & noexcept(std::is_nothrow_invocable_v<ThenFn&, MatchArg<T>> &&
+                                               std::is_nothrow_invocable_v<ElseFn&>)
+            -> std::invoke_result_t<ThenFn&, MatchArg<T>> {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            static_assert(std::is_same_v<std::invoke_result_t<ThenFn&, MatchArg<T>>,
+                                         std::invoke_result_t<ElseFn&>>,
+                          "if_let()'s then_fn and else_fn must return the same type");
+            if (self->template holds<T>()) {
+                return then_fn(self->template payload_ref<index_of_v<T, Ts...>>());
             }
+            return else_fn();
+        }
+
+        template <typename T, typename ThenFn, typename ElseFn>
+        fn if_let(ThenFn&& then_fn, ElseFn&& else_fn) const& noexcept(
+            std::is_nothrow_invocable_v<ThenFn&, ConstMatchArg<T>> &&
+            std::is_nothrow_invocable_v<ElseFn&>)
+            -> std::invoke_result_t<ThenFn&, ConstMatchArg<T>> {
+            static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
+            static_assert(std::is_same_v<std::invoke_result_t<ThenFn&, ConstMatchArg<T>>,
+                                         std::invoke_result_t<ElseFn&>>,
+                          "if_let()'s then_fn and else_fn must return the same type");
+            if (self->template holds<T>()) {
+                return then_fn(self->template payload_ref<index_of_v<T, Ts...>>());
+            }
+            return else_fn();
         }
 
         private:
@@ -365,11 +476,77 @@ namespace niches {
             } else {
                 using T = StorageRepresentation<std::tuple_element_t<I, std::tuple<Ts...>>>;
                 constexpr let niche = Niche<typename Layout::Donor>::range;
-                if constexpr (sizeof(T) <= niche.offset) {
+                if constexpr (effective_payload_size<T> <= niche.offset) {
                     return 0;
                 } else {
                     return align_up(niche.offset + niche.width, alignof(T));
                 }
+            }
+        }
+
+        // Extracts a reference to alternative I's payload, laundering
+        // through the same reinterpret_cast (and double-pointer-dereference
+        // for a reference alternative, recovering the referent from the
+        // pointer it's actually stored as) that get<T>() used to do
+        // inline - shared by match()/if_let() now that get<T>() itself is
+        // gone. Only ever called after holds<T>()/the active index is
+        // already confirmed to match I.
+        template <std::size_t I> fn payload_ref() & -> decltype(auto) {
+            using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+            constexpr let offset = payload_offset<I>();
+            if constexpr (std::is_reference_v<T>) {
+                using Referent = std::remove_reference_t<T>;
+                return **std::launder(reinterpret_cast<Referent**>(&self->storage_[offset]));
+            } else {
+                return *std::launder(reinterpret_cast<T*>(&self->storage_[offset]));
+            }
+        }
+
+        template <std::size_t I> fn payload_ref() const& -> decltype(auto) {
+            using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+            constexpr let offset = payload_offset<I>();
+            if constexpr (std::is_reference_v<T>) {
+                using Referent = std::remove_reference_t<T>;
+                return **std::launder(reinterpret_cast<Referent* const*>(&self->storage_[offset]));
+            } else {
+                return *std::launder(reinterpret_cast<const T*>(&self->storage_[offset]));
+            }
+        }
+
+        // Runtime-index-driven dispatch for match(): walks I = 0..N-1 at
+        // compile time (so every alternative's closure-invocability is
+        // checked regardless of which one is active at runtime - see the
+        // per-branch static_assert below), and at whichever I equals the
+        // actual runtime active index, extracts that alternative's payload
+        // and calls into the combined overload set. Structurally the same
+        // recursive shape as destroy_at<I>/move_construct_at<I> above.
+        template <std::size_t I, typename Ovl>
+        fn match_dispatch(Ovl& ovl, std::size_t active) & -> decltype(auto) {
+            using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+            static_assert(std::is_invocable_v<Ovl&, MatchArg<T>>,
+                          "match() has no closure whose overload matches this alternative");
+            if constexpr (I + 1 < sizeof...(Ts)) {
+                if (active == I) {
+                    return ovl(self->template payload_ref<I>());
+                }
+                return self->template match_dispatch<I + 1>(ovl, active);
+            } else {
+                return ovl(self->template payload_ref<I>());
+            }
+        }
+
+        template <std::size_t I, typename Ovl>
+        fn match_dispatch(Ovl& ovl, std::size_t active) const& -> decltype(auto) {
+            using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+            static_assert(std::is_invocable_v<Ovl&, ConstMatchArg<T>>,
+                          "match() has no closure whose overload matches this alternative");
+            if constexpr (I + 1 < sizeof...(Ts)) {
+                if (active == I) {
+                    return ovl(self->template payload_ref<I>());
+                }
+                return self->template match_dispatch<I + 1>(ovl, active);
+            } else {
+                return ovl(self->template payload_ref<I>());
             }
         }
 

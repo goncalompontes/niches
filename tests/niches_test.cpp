@@ -359,11 +359,12 @@ namespace fuzz_probes {
         auto v = V::template create<Active>(Active::make(tag));
         CHECK(v.template holds<Active>());
         using TagType = decltype(std::declval<Active>().tag);
-        CHECK(v.template get<Active>().get().tag == static_cast<TagType>(tag));
+        v.template if_let<Active>([&](Active& a) { CHECK(a.tag == static_cast<TagType>(tag)); });
 
         auto moved = std::move(v);
         CHECK(moved.template holds<Active>());
-        CHECK(moved.template get<Active>().get().tag == static_cast<TagType>(tag));
+        moved.template if_let<Active>(
+            [&](Active& a) { CHECK(a.tag == static_cast<TagType>(tag)); });
     }
 
     template <typename V, typename From, typename To> void check_move_assign_pair() {
@@ -373,7 +374,7 @@ namespace fuzz_probes {
             a = std::move(b);
             CHECK(a.template holds<To>());
             using TagType = decltype(std::declval<To>().tag);
-            CHECK(a.template get<To>().get().tag == static_cast<TagType>(2));
+            a.template if_let<To>([](To& t) { CHECK(t.tag == static_cast<TagType>(2)); });
         }
     }
 
@@ -682,25 +683,27 @@ TEST_CASE("Variant<Ts...> holds and returns any one of several distinct payload 
     auto v1 = niches::Variant<bool, int, Custom>::create<int>(42);
     CHECK(v1.holds<int>());
     CHECK(v1.index() == 1);
-    CHECK(v1.get<int>().get() == 42);
+    v1.if_let<int>([](int& i) { CHECK(i == 42); });
 
     auto v2 = niches::Variant<bool, int, Custom>::create<bool>(true);
     CHECK(v2.holds<bool>());
     CHECK(v2.index() == 0);
-    CHECK(v2.get<bool>().get() == true);
+    v2.if_let<bool>([](bool& b) { CHECK(b == true); });
 
     auto v3 = niches::Variant<bool, int, Custom>::create<Custom>(Custom{7, 3.14});
     CHECK(v3.holds<Custom>());
     CHECK(v3.index() == 2);
-    CHECK(v3.get<Custom>().get().a == 7);
-    CHECK(v3.get<Custom>().get().b == doctest::Approx(3.14));
+    v3.if_let<Custom>([](Custom& c) {
+        CHECK(c.a == 7);
+        CHECK(c.b == doctest::Approx(3.14));
+    });
 }
 
 TEST_CASE("Variant<Ts...> move construction transfers the active alternative") {
     auto v1 = niches::Variant<bool, int, Custom>::create<Custom>(Custom{7, 3.14});
     auto v2 = std::move(v1);
     CHECK(v2.holds<Custom>());
-    CHECK(v2.get<Custom>().get().a == 7);
+    v2.if_let<Custom>([](Custom& c) { CHECK(c.a == 7); });
 }
 
 TEST_CASE("Variant<Ts...> destroys only its active alternative, exactly once") {
@@ -727,7 +730,7 @@ TEST_CASE("Variant<Ts...> move-assignment destroys the old alternative, not the 
     CHECK(TrackInt::int_destroyed == 0);
     CHECK(TrackBool::bool_destroyed == 1);
     CHECK(a.holds<TrackInt>());
-    CHECK(a.get<TrackInt>().get().value == 7);
+    a.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 7); });
 }
 
 TEST_CASE("VariantLayout picks the largest alternative as donor") {
@@ -803,8 +806,10 @@ TEST_CASE("Variant<Ts...> nests correctly, and the outer Variant is itself niche
 
     auto v = Outer::create<Inner>(Inner::create<bool>(true));
     CHECK(v.holds<Inner>());
-    CHECK(v.get<Inner>().get().holds<bool>());
-    CHECK(v.get<Inner>().get().get<bool>().get() == true);
+    v.if_let<Inner>([](Inner& inner) {
+        CHECK(inner.holds<bool>());
+        inner.if_let<bool>([](bool& b) { CHECK(b == true); });
+    });
 
     // BiggerWithNiche (32 bytes) is the larger alternative and has a real
     // niche (its own bool flag at offset 24); Inner (8 bytes) fits before
@@ -836,8 +841,10 @@ TEST_CASE("Variant<Ts...> nests correctly even when the outer stays tagged, stil
 
     auto v = Outer::create<NoNicheAtAll>(NoNicheAtAll{1, 2});
     CHECK(v.holds<NoNicheAtAll>());
-    CHECK(v.get<NoNicheAtAll>().get().x == 1);
-    CHECK(v.get<NoNicheAtAll>().get().y == 2);
+    v.if_let<NoNicheAtAll>([](NoNicheAtAll& n) {
+        CHECK(n.x == 1);
+        CHECK(n.y == 2);
+    });
 
     CHECK_FALSE(Outer::is_niche_optimized);
     CHECK(niches::Niche<Outer>::has_niche);
@@ -859,22 +866,22 @@ TEST_CASE("Variant<Ts...> dispatches correctly across a donor plus three distinc
 
     auto v0 = V::create<BiggerPayload1>(BiggerPayload1{1, 2, 3});
     CHECK(v0.holds<BiggerPayload1>());
-    CHECK(v0.get<BiggerPayload1>().get().y == 2);
+    v0.if_let<BiggerPayload1>([](BiggerPayload1& p) { CHECK(p.y == 2); });
     CHECK(v0.index() == 0);
 
     auto v1 = V::create<BiggerPayload2>(BiggerPayload2{{'a', 'b', 'c'}});
     CHECK(v1.holds<BiggerPayload2>());
-    CHECK(v1.get<BiggerPayload2>().get().c[1] == 'b');
+    v1.if_let<BiggerPayload2>([](BiggerPayload2& p) { CHECK(p.c[1] == 'b'); });
     CHECK(v1.index() == 1);
 
     auto v2 = V::create<BiggerNoNiche>(BiggerNoNiche{9, 2.5});
     CHECK(v2.holds<BiggerNoNiche>());
-    CHECK(v2.get<BiggerNoNiche>().get().b == doctest::Approx(2.5));
+    v2.if_let<BiggerNoNiche>([](BiggerNoNiche& n) { CHECK(n.b == doctest::Approx(2.5)); });
     CHECK(v2.index() == 2);
 
     auto v3 = V::create<BiggerWithNiche>(BiggerWithNiche{1, 2, 3, true});
     CHECK(v3.holds<BiggerWithNiche>());
-    CHECK(v3.get<BiggerWithNiche>().get().flag == true);
+    v3.if_let<BiggerWithNiche>([](BiggerWithNiche& w) { CHECK(w.flag == true); });
     CHECK(v3.index() == 3);
 }
 
@@ -898,7 +905,7 @@ TEST_CASE("Variant<Ts...> move-assignment through niche-optimized storage destro
     a = std::move(b);
     CHECK(TrackInt::int_destroyed == 0);
     CHECK(a.holds<TrackInt>());
-    CHECK(a.get<TrackInt>().get().value == 7);
+    a.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 7); });
 }
 
 TEST_CASE("Variant<T> with a single alternative reduces to exactly that alternative's own niche") {
@@ -908,7 +915,7 @@ TEST_CASE("Variant<T> with a single alternative reduces to exactly that alternat
 
     auto v = V::create<SoloAlt>(SoloAlt{42, true});
     CHECK(v.holds<SoloAlt>());
-    CHECK(v.get<SoloAlt>().get().x == 42);
+    v.if_let<SoloAlt>([](SoloAlt& s) { CHECK(s.x == 42); });
     CHECK(v.index() == 0);
 
     CHECK(niches::Niche<V>::has_niche);
@@ -917,11 +924,11 @@ TEST_CASE("Variant<T> with a single alternative reduces to exactly that alternat
     CHECK(niches::Niche<V>::range.valid_end == 1);
 }
 
-TEST_CASE("Variant<Ts...> const get<T>() returns the active alternative") {
+TEST_CASE("Variant<Ts...> const-qualified if_let<T>() returns the active alternative") {
     using V = niches::Variant<int, bool>;
     const V v = V::create<int>(99);
     CHECK(v.holds<int>());
-    CHECK(v.get<int>().get() == 99);
+    v.if_let<int>([](const int& i) { CHECK(i == 99); });
 }
 
 TEST_CASE("Variant<Ts...> places a non-donor alternative after the niche field when nothing fits "
@@ -935,12 +942,14 @@ TEST_CASE("Variant<Ts...> places a non-donor alternative after the niche field w
 
     auto v1 = V::create<AfterAlt>(AfterAlt{{'x', 'y', 'z', '1', '2', '3', '4', '5', '6', '7'}});
     CHECK(v1.holds<AfterAlt>());
-    CHECK(v1.get<AfterAlt>().get().c[3] == '1');
-    CHECK(v1.get<AfterAlt>().get().c[9] == '7');
+    v1.if_let<AfterAlt>([](AfterAlt& a) {
+        CHECK(a.c[3] == '1');
+        CHECK(a.c[9] == '7');
+    });
 
     auto v2 = V::create<NicheAtStart>(NicheAtStart{false, 3.25});
     CHECK(v2.holds<NicheAtStart>());
-    CHECK(v2.get<NicheAtStart>().get().payload == doctest::Approx(3.25));
+    v2.if_let<NicheAtStart>([](NicheAtStart& n) { CHECK(n.payload == doctest::Approx(3.25)); });
 }
 
 TEST_CASE("Variant<Ts...> reads and writes a multi-byte niche tag correctly") {
@@ -954,11 +963,11 @@ TEST_CASE("Variant<Ts...> reads and writes a multi-byte niche tag correctly") {
     auto v1 = V::create<WithNonZero16>(
         WithNonZero16{niches::NonZero<std::int16_t>::create(5), {0, 0, 0, 0, 0, 0}});
     CHECK(v1.holds<WithNonZero16>());
-    CHECK(v1.get<WithNonZero16>().get().nz.get() == 5);
+    v1.if_let<WithNonZero16>([](WithNonZero16& w) { CHECK(w.nz.get() == 5); });
 
     auto v2 = V::create<SixByteAlt>(SixByteAlt{{'a', 'b', 'c', 'd', 'e', 'f'}});
     CHECK(v2.holds<SixByteAlt>());
-    CHECK(v2.get<SixByteAlt>().get().c[5] == 'f');
+    v2.if_let<SixByteAlt>([](SixByteAlt& s) { CHECK(s.c[5] == 'f'); });
     CHECK_FALSE(v2.holds<WithNonZero16>());
 }
 
@@ -993,7 +1002,7 @@ TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() corr
         TrackInt::int_destroyed = 0;
         TrackBool::bool_destroyed = 0;
         CHECK(v.holds<TrackInt>());
-        CHECK(v.get<TrackInt>().get().value == 7);
+        v.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 7); });
     }
     CHECK(TrackInt::int_destroyed == 1);
     CHECK(TrackBool::bool_destroyed == 0);
@@ -1018,8 +1027,10 @@ TEST_CASE("Variant<Ts...>::create<T> constructs in place from arbitrary construc
     using V = niches::Variant<Point, bool>;
     auto v = V::create<Point>(3, 4);
     CHECK(v.holds<Point>());
-    CHECK(v.get<Point>().get().x == 3);
-    CHECK(v.get<Point>().get().y == 4);
+    v.if_let<Point>([](Point& p) {
+        CHECK(p.x == 3);
+        CHECK(p.y == 4);
+    });
 }
 
 TEST_CASE("Variant<Ts...>::create<T> supports a move-only alternative via forwarding, no copy") {
@@ -1032,9 +1043,9 @@ TEST_CASE("Variant<Ts...>::create<T> supports a move-only alternative via forwar
     };
     using V = niches::Variant<MoveOnly, bool>;
     auto v = V::create<MoveOnly>(7);
-    CHECK(v.get<MoveOnly>().get().value == 7);
+    v.if_let<MoveOnly>([](MoveOnly& m) { CHECK(m.value == 7); });
     auto moved = std::move(v);
-    CHECK(moved.get<MoveOnly>().get().value == 7);
+    moved.if_let<MoveOnly>([](MoveOnly& m) { CHECK(m.value == 7); });
 }
 
 TEST_CASE("Variant<Ts...>::create noexcept honestly reflects both T's own construction and "
@@ -1068,16 +1079,16 @@ TEST_CASE("Variant<Ts...> holds a T& alternative, preserving referent identity t
     int x = 99;
     auto v = V::create<int&>(x);
     CHECK(v.holds<int&>());
-    CHECK(&v.get<int&>().get() == &x);
+    v.if_let<int&>([&](int& r) { CHECK(&r == &x); });
 
-    v.get<int&>().get() = 100;
+    v.if_let<int&>([](int& r) { r = 100; });
     CHECK(x == 100); // confirms it's a genuine reference, not a copy
 
     auto moved = std::move(v);
-    CHECK(&moved.get<int&>().get() == &x);
+    moved.if_let<int&>([&](int& r) { CHECK(&r == &x); });
 
     const auto& cmoved = moved;
-    CHECK(&cmoved.get<int&>().get() == &x);
+    cmoved.if_let<int&>([&](const int& r) { CHECK(&r == &x); });
 }
 
 TEST_CASE("Variant<Ts...> holds a T&& alternative via the safe pattern (bind to a named local, "
@@ -1086,7 +1097,7 @@ TEST_CASE("Variant<Ts...> holds a T&& alternative via the safe pattern (bind to 
     int y = 5;
     auto v = V::create<int&&>(std::move(y));
     CHECK(v.holds<int&&>());
-    CHECK(&v.get<int&&>().get() == &y);
+    v.if_let<int&&>([&](int& r) { CHECK(&r == &y); });
 }
 
 TEST_CASE("Variant<Ts...> destroying a reference alternative is a correct no-op - the referent "
@@ -1114,11 +1125,11 @@ TEST_CASE("Variant<Ts...> places a reference alternative as a non-donor sibling 
     int z = 3;
     auto v = V::create<int&>(z);
     CHECK(v.holds<int&>());
-    CHECK(&v.get<int&>().get() == &z);
+    v.if_let<int&>([&](int& r) { CHECK(&r == &z); });
 
     auto v2 = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
     CHECK(v2.holds<BigWithNiche>());
-    CHECK(v2.get<BigWithNiche>().get().flag == true);
+    v2.if_let<BigWithNiche>([](BigWithNiche& b) { CHECK(b.flag == true); });
 }
 
 TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args...-forwarding "
@@ -1137,30 +1148,81 @@ TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args
 
         auto c = std::move(a);
         CHECK(TrackInt::int_destroyed == 0);
-        CHECK(c.get<TrackInt>().get().value == 1);
+        c.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 1); });
 
         auto d = V::create<TrackBool>(false);
         d = std::move(c);
         CHECK(TrackInt::int_destroyed == 0);
         CHECK(TrackBool::bool_destroyed == 1); // d's old TrackBool(false), destroyed exactly once
-        CHECK(d.get<TrackInt>().get().value == 1);
+        d.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 1); });
     }
 }
 
-TEST_CASE("Variant<Ts...>::get<T>() on the wrong alternative returns an empty Option instead of "
-          "triggering UB, previously impossible to express since get<T>() used to just assert") {
+TEST_CASE("Variant<Ts...>::if_let<T>() on the wrong alternative silently does nothing instead of "
+          "triggering UB - the closure-based replacement for the removed assert-then-UB get<T>()") {
     using V = niches::Variant<int, bool>;
     auto v = V::create<int>(42);
     CHECK(v.holds<int>());
 
-    auto wrong = v.get<bool>();
-    CHECK_FALSE(wrong.has_value());
+    bool wrong_fired = false;
+    v.if_let<bool>([&](bool&) { wrong_fired = true; });
+    CHECK_FALSE(wrong_fired);
 
-    auto right = v.get<int>();
-    CHECK(right.has_value());
-    CHECK(right.get() == 42);
+    bool right_fired = false;
+    v.if_let<int>([&](int& i) {
+        right_fired = true;
+        CHECK(i == 42);
+    });
+    CHECK(right_fired);
+
+    // if_let's then/else form makes the "wrong alternative" outcome
+    // explicit rather than silent, when that's what's wanted.
+    auto else_result = v.if_let<bool>([](bool&) { return 1; }, [] { return -1; });
+    CHECK(else_result == -1);
 
     const V& cv = v;
-    auto cwrong = cv.get<bool>();
-    CHECK_FALSE(cwrong.has_value());
+    bool const_wrong_fired = false;
+    cv.if_let<bool>([&](const bool&) { const_wrong_fired = true; });
+    CHECK_FALSE(const_wrong_fired);
+}
+
+TEST_CASE("Variant<Ts...>::match() dispatches via overload-set resolution: a typed closure wins "
+          "over a generic catch-all when both are present") {
+    using V = niches::Variant<Custom, int>;
+
+    auto v1 = V::create<Custom>(Custom{7, 3.14});
+    auto r1 = v1.match([](Custom& c) { return c.a; }, [](auto&) { return -1; });
+    CHECK(r1 == 7);
+
+    // the catch-all handles int here - its body must stay well-formed for
+    // BOTH the mutable and const-qualified argument of every alternative
+    // (see match()'s own doc comment), so it's guarded with if constexpr
+    // rather than unconditionally casting to int (which would fail to
+    // compile once instantiated against Custom).
+    auto v2 = V::create<int>(9);
+    auto r2 = v2.match([](Custom&) { return -1; },
+                       [](auto& x) {
+                           if constexpr (std::is_arithmetic_v<std::decay_t<decltype(x)>>) {
+                               return int(x) * 10;
+                           } else {
+                               return -1;
+                           }
+                       });
+    CHECK(r2 == 90);
+}
+
+TEST_CASE("Variant<Ts...>::match() correctly dispatches to a reference-typed alternative") {
+    using V = niches::Variant<int&, Custom>;
+    int counter = 10;
+    auto v = V::create<int&>(counter);
+
+    auto r = v.match([](int& i) { return i; }, [](Custom&) { return -1; });
+    CHECK(r == 10);
+
+    v.match([](int& i) { i = 41; }, [](Custom&) {});
+    CHECK(counter == 41);
+
+    const V& cv = v;
+    auto cr = cv.match([](const int& i) { return i; }, [](const Custom&) { return -1; });
+    CHECK(cr == 41);
 }

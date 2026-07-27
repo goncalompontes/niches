@@ -53,8 +53,10 @@ TEST_CASE("Option<T> falls back to a tagged bool when T has no niche") {
 
     auto some = O::create(NoNiche{1, 2});
     CHECK(some.has_value());
-    CHECK(some.get().a == 1);
-    CHECK(some.get().b == 2);
+    some.if_some([](NoNiche& n) {
+        CHECK(n.a == 1);
+        CHECK(n.b == 2);
+    });
 
     auto none = O::empty();
     CHECK_FALSE(none.has_value());
@@ -67,7 +69,7 @@ TEST_CASE("Option<T> is niche-optimized (zero extra bytes) when T has a niche") 
 
     auto some = O::create(true);
     CHECK(some.has_value());
-    CHECK(some.get() == true);
+    some.if_some([](bool& b) { CHECK(b == true); });
 
     auto none = O::empty();
     CHECK_FALSE(none.has_value());
@@ -91,8 +93,10 @@ TEST_CASE("Option<Option<T>> nests with zero overhead when the inner Option has 
 
     auto some = OO::create(niches::Option<bool>::create(false));
     CHECK(some.has_value());
-    CHECK(some.get().has_value());
-    CHECK(some.get().get() == false);
+    some.if_some([](niches::Option<bool>& inner) {
+        CHECK(inner.has_value());
+        inner.if_some([](bool& b) { CHECK(b == false); });
+    });
 
     auto none = OO::empty();
     CHECK_FALSE(none.has_value());
@@ -111,9 +115,9 @@ TEST_CASE("a struct containing an Option<T> member picks up a derived niche thro
 TEST_CASE("Option<T> supports move for a move-only T") {
     using O = niches::Option<MoveOnly>;
     auto v = O::create(7);
-    CHECK(v.get().value == 7);
+    v.if_some([](MoveOnly& m) { CHECK(m.value == 7); });
     auto moved = std::move(v);
-    CHECK(moved.get().value == 7);
+    moved.if_some([](MoveOnly& m) { CHECK(m.value == 7); });
 }
 
 TEST_CASE("Option<T> is conditionally copyable, mirroring T's own copyability") {
@@ -123,9 +127,9 @@ TEST_CASE("Option<T> is conditionally copyable, mirroring T's own copyability") 
     auto a = niches::Option<int>::create(5);
     auto b = a; // copy
     CHECK(b.has_value());
-    CHECK(b.get() == 5);
+    b.if_some([](int& i) { CHECK(i == 5); });
     CHECK(a.has_value());
-    CHECK(a.get() == 5); // a is untouched by copying from it
+    a.if_some([](int& i) { CHECK(i == 5); }); // a is untouched by copying from it
 }
 
 TEST_CASE("Option<T> destroys its value exactly once, and does not destroy anything when empty") {
@@ -152,8 +156,8 @@ TEST_CASE("Option<T>::create noexcept honestly reflects both T's construction an
     static_assert(noexcept(niches::Option<NothrowMove>::create()));
 }
 
-TEST_CASE("Option<T&> holds a genuine reference, preserving referent identity through get() and "
-          "is unconditionally copyable") {
+TEST_CASE("Option<T&> holds a genuine reference, preserving referent identity through if_some() "
+          "and is unconditionally copyable") {
     using O = niches::Option<int&>;
     static_assert(std::is_copy_constructible_v<O>);
     CHECK(sizeof(O) == sizeof(int*));
@@ -161,16 +165,16 @@ TEST_CASE("Option<T&> holds a genuine reference, preserving referent identity th
     int x = 42;
     auto some = O::create(x);
     CHECK(some.has_value());
-    CHECK(&some.get() == &x);
+    some.if_some([&](int& r) { CHECK(&r == &x); });
 
-    some.get() = 43;
+    some.if_some([](int& r) { r = 43; });
     CHECK(x == 43); // confirms it's a genuine reference, not a copy
 
     auto none = O::empty();
     CHECK_FALSE(none.has_value());
 
     auto copy = some;
-    CHECK(&copy.get() == &x);
+    copy.if_some([&](int& r) { CHECK(&r == &x); });
 }
 
 TEST_CASE("Option<T&&> holds a reference via the safe pattern (bind to a named local, then pass "
@@ -179,23 +183,75 @@ TEST_CASE("Option<T&&> holds a reference via the safe pattern (bind to a named l
     int y = 7;
     auto some = O::create(std::move(y));
     CHECK(some.has_value());
-    CHECK(&some.get() == &y);
+    some.if_some([&](int& r) { CHECK(&r == &y); });
 }
 
-TEST_CASE("Niche<Option<T&>> and Niche<Option<T&&>> expose the non-null pointer niche, same shape "
-          "as Niche<NonNull<T>>") {
-    CHECK(niches::Niche<niches::Option<int&>>::has_niche);
-    CHECK(niches::Niche<niches::Option<int&>>::range.width == sizeof(int*));
-    CHECK(niches::Niche<niches::Option<int&&>>::has_niche);
-    CHECK(niches::Niche<niches::Option<int&&>>::range.width == sizeof(int*));
+TEST_CASE("Niche<Option<T&>> and Niche<Option<T&&>> correctly report NO remaining niche - a "
+          "reference's only spare bit pattern (a null pointer) is exactly the one Option's own "
+          "None state already consumes, leaving nothing left over for further nesting") {
+    // This corrects a real latent bug in this library's own previous
+    // hand-written Niche<Option<T&>>/Niche<Option<T&&>> specializations,
+    // caught by rebuilding Option<T> on top of Variant<Some<T>, None>
+    // instead: the old formula just copied Niche<T&>'s own range verbatim
+    // (valid=[1, all_ones_mask]), which describes what bit patterns a
+    // BARE T& can hold - it did not account for Option<T&> itself already
+    // spending that reference's one spare pattern (null) to represent
+    // None. A struct nesting further on top of that stale "has_niche"
+    // claim would have silently collided its own sentinel with Option's
+    // None state. Compare with Niche<Option<bool>> just above: bool has
+    // 254 spare patterns, Option<bool> consumes 1 for None and correctly
+    // exposes the remaining 253 - a reference only ever has exactly 1
+    // spare pattern to begin with (null), so consuming it for None
+    // correctly leaves exactly 0.
+    CHECK_FALSE(niches::Niche<niches::Option<int&>>::has_niche);
+    CHECK_FALSE(niches::Niche<niches::Option<int&&>>::has_niche);
 }
 
-TEST_CASE("a struct containing an Option<T&> member picks up a derived niche through the existing "
-          "generic struct-derive path") {
+TEST_CASE("a struct containing an Option<T&> member does NOT pick up a derived niche, since "
+          "Option<T&> itself has none left (see the test above)") {
     struct HasOptionRef : niches::DeriveNiche {
         int payload;
         niches::Option<int&> maybe_ref;
     };
-    CHECK(niches::Niche<HasOptionRef>::has_niche);
-    CHECK(niches::Niche<HasOptionRef>::range.offset == offsetof(HasOptionRef, maybe_ref));
+    CHECK_FALSE(niches::Niche<HasOptionRef>::has_niche);
+}
+
+TEST_CASE("Some<T>::operator*() derefs to the wrapped value, both mutably and const") {
+    niches::Some<int> s(42);
+    CHECK(*s == 42);
+    *s = 43;
+    CHECK(s.inner == 43);
+
+    const niches::Some<int>& cs = s;
+    CHECK(*cs == 43);
+
+    int x = 7;
+    niches::Some<int&> sr(x);
+    *sr = 8;
+    CHECK(x == 8);
+}
+
+TEST_CASE("Option<T>::match() returns a unified value from either the some_fn or none_fn branch") {
+    auto some = niches::Option<int>::create(10);
+    auto r1 = some.match([](int& i) { return i * 2; }, [] { return -1; });
+    CHECK(r1 == 20);
+
+    auto none = niches::Option<int>::empty();
+    auto r2 = none.match([](int& i) { return i * 2; }, [] { return -1; });
+    CHECK(r2 == -1);
+
+    const auto& csome = some;
+    auto r3 = csome.match([](const int& i) { return i * 2; }, [] { return -1; });
+    CHECK(r3 == 20);
+}
+
+TEST_CASE("Option<T>::if_some() with an else branch mirrors Rust's if-let-else, unified return "
+          "type across both branches") {
+    auto some = niches::Option<int>::create(10);
+    auto r1 = some.if_some([](int& i) { return i + 1; }, [] { return -1; });
+    CHECK(r1 == 11);
+
+    auto none = niches::Option<int>::empty();
+    auto r2 = none.if_some([](int& i) { return i + 1; }, [] { return -1; });
+    CHECK(r2 == -1);
 }

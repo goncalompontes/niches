@@ -5,8 +5,8 @@
 #ifndef NICHES_NICHES_H
 #define NICHES_NICHES_H
 
-#include "niches/option.hpp"
 #include "niches/range.hpp"
 #include "niches/variant.hpp"
+#include "niches/option.hpp"
 
 #endif // NICHES_NICHES_H
