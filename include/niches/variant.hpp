@@ -188,12 +188,24 @@ namespace niches {
     // so an alternative aligned beyond 8 (rare - needs an over-aligned
     // or exotic type) may still leave some residual padding, same as
     // before this existed for that case, never worse.
+    // The Count <= (1 << 32) check must shift within std::uint64_t, not
+    // std::size_t: on a genuinely 32-bit target (confirmed by actually
+    // cross-compiling to arm-none-eabi, not just reasoned about - see the
+    // regression test using this), std::size_t is only 32 bits wide, and
+    // shifting a 32-bit value by 32 is undefined behavior (the shift
+    // amount must be strictly less than the operand's own width) - GCC
+    // hard-errors on it outright once the branch is actually evaluated,
+    // rather than silently miscomputing. std::uint64_t is fixed at 64
+    // bits by <cstdint>'s own guarantee regardless of the target's native
+    // size_t, so the shift - and Count's promotion into that comparison -
+    // stays well-defined on every target.
     template <std::size_t Count, std::size_t Align>
     constexpr fn discriminant_width() -> std::size_t {
-        constexpr let min_for_count = Count <= 256                      ? std::size_t{1}
-                                      : Count <= 65536                  ? std::size_t{2}
-                                      : Count <= (std::size_t{1} << 32) ? std::size_t{4}
-                                                                        : std::size_t{8};
+        constexpr let min_for_count = Count <= 256     ? std::size_t{1}
+                                      : Count <= 65536 ? std::size_t{2}
+                                      : std::uint64_t{Count} <= (std::uint64_t{1} << 32)
+                                          ? std::size_t{4}
+                                          : std::size_t{8};
         return min_for_count > Align ? min_for_count : Align;
     }
 

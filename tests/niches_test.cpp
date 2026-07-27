@@ -1092,6 +1092,26 @@ TEST_CASE("Variant<Ts...>'s discriminant caps at uint64_t when an alternative's 
     CHECK(v.holds<AlsoOveraligned>());
 }
 
+TEST_CASE("discriminant_width<Count, Align>() stays well-defined for Count > 65536 even on a "
+          "target where std::size_t is only 32 bits wide") {
+    // Real bug, found by actually cross-compiling to a genuine 32-bit
+    // target (arm-none-eabi), not just reasoned about: the Count > 65536
+    // branch used to compare against std::size_t{1} << 32 - well-defined
+    // on this project's usual 64-bit host (size_t is 8 bytes, 32 < 64),
+    // but shifting a 32-bit std::size_t by 32 is undefined behavior (the
+    // shift amount must be strictly less than the operand's own width),
+    // and GCC hard-errors on it once the branch actually gets evaluated
+    // on such a target. Fixed by shifting within std::uint64_t (fixed at
+    // 64 bits by <cstdint>'s own guarantee) instead of std::size_t.
+    // These specific Count values are chosen to actually reach and
+    // evaluate that branch - Count <= 65536 never touches it at all,
+    // which is exactly why this went unnoticed until real cross-
+    // compilation exercised it.
+    static_assert(niches::discriminant_width<100000, 1>() == 4);
+    static_assert(niches::discriminant_width<100000, 8>() == 8);
+    CHECK(true);
+}
+
 TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() correctly across all "
           "alternatives") {
     // Shrinking index_'s storage type must not change which alternative
