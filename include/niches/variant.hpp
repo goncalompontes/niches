@@ -166,15 +166,43 @@ namespace niches {
         }();
     };
 
-    // The smallest unsigned integer type that can represent Count distinct
-    // discriminant values (0..Count-1) - mirrors rustc's own minimal-width
-    // tag selection instead of always paying for a full std::size_t.
-    template <std::size_t Count>
-    using DiscriminantType =
-        std::conditional_t<(Count <= 256), std::uint8_t,
-                           std::conditional_t<(Count <= 65536), std::uint16_t,
-                                              std::conditional_t<(Count <= (std::size_t{1} << 32)),
-                                                                 std::uint32_t, std::uint64_t>>>;
+    // How wide Discriminant needs to be: at least enough bytes to
+    // represent Count distinct values (0..Count-1), but never narrower
+    // than Align. A discriminant narrower than the payload's own
+    // alignment requirement leaves the compiler to insert real, dead
+    // padding between them to satisfy it - bytes the library never
+    // touches and can't safely claim any meaning for (see the
+    // padding-as-niche discussion this project already had: reading
+    // meaning into ordinary compiler-inserted padding is unsound, since
+    // nothing guarantees its contents are stable). Widening the
+    // discriminant to Align bytes instead consumes exactly the same
+    // total space - it was going to be spent either way, as real
+    // discriminant + padding, or as one wider discriminant - but now
+    // every one of those bytes is under the library's own control (only
+    // 0..Count-1 is ever written), so whatever's left over is a genuine,
+    // soundly-derived niche via Niche<Variant<Ts...>> below, not
+    // unclaimed dead space. Confirmed this isn't a novel idea - rustc
+    // does the exact same thing (e.g. widening a tag to 4 bytes
+    // specifically to sit flush with a 4-byte-aligned payload and avoid
+    // padding). Capped at 8 bytes: no standard integer type goes wider,
+    // so an alternative aligned beyond 8 (rare - needs an over-aligned
+    // or exotic type) may still leave some residual padding, same as
+    // before this existed for that case, never worse.
+    template <std::size_t Count, std::size_t Align>
+    constexpr fn discriminant_width() -> std::size_t {
+        constexpr let min_for_count = Count <= 256                      ? std::size_t{1}
+                                      : Count <= 65536                  ? std::size_t{2}
+                                      : Count <= (std::size_t{1} << 32) ? std::size_t{4}
+                                                                        : std::size_t{8};
+        return min_for_count > Align ? min_for_count : Align;
+    }
+
+    template <std::size_t Count, std::size_t Align>
+    using DiscriminantType = std::conditional_t<
+        (discriminant_width<Count, Align>() <= 1), std::uint8_t,
+        std::conditional_t<(discriminant_width<Count, Align>() <= 2), std::uint16_t,
+                           std::conditional_t<(discriminant_width<Count, Align>() <= 4),
+                                              std::uint32_t, std::uint64_t>>>;
 
     // Implementation detail for match()'s overload-set dispatch (the
     // classic "overloaded lambda" idiom): combines any number of callables
@@ -261,8 +289,13 @@ namespace niches {
                       "Variant<Ts...> requires all alternative types to be distinct");
         static_assert(!(std::is_void_v<Ts> || ...), "Variant<Ts...> alternatives cannot be void");
 
-        using Discriminant = DiscriminantType<sizeof...(Ts)>;
+        // Layout declared first so Discriminant can reference
+        // Layout::storage_align - VariantLayout<Ts...> is a separate,
+        // already-fully-instantiated type by this point, so this doesn't
+        // rely on forward-referencing Variant's own, later-declared
+        // storage_align member from within an earlier using-declaration.
         using Layout = VariantLayout<Ts...>;
+        using Discriminant = DiscriminantType<sizeof...(Ts), Layout::storage_align>;
         static constexpr let is_niche_optimized = Layout::niche_optimizable;
 
         // Constructs T in place from Args..., forwarded directly into its

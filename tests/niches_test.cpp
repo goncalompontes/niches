@@ -1029,6 +1029,69 @@ TEST_CASE("Variant<Ts...>'s own discriminant is shrunk to fit and exposed as a n
     CHECK(niches::Niche<V>::range.valid_end == 1);
 }
 
+TEST_CASE("Variant<Ts...>'s discriminant widens to absorb alignment padding instead of leaving it "
+          "as dead space, when the alternatives need it") {
+    // Two same-size (4 bytes), no-niche, 4-byte-aligned alternatives: a
+    // 1-byte discriminant (enough for 2 values) would leave the compiler
+    // to insert 3 bytes of real, uncontrolled padding before the 4-byte
+    // payload - dead space nobody can safely read meaning into. Widening
+    // the discriminant to 4 bytes (matching storage_align) costs nothing
+    // (those bytes were being spent either way), but turns them into a
+    // real, library-controlled field with a known, narrow valid range -
+    // exposable as a genuine niche.
+    struct FourByteA {
+        int x;
+    };
+    struct FourByteB {
+        int y;
+    };
+    using V = niches::Variant<FourByteA, FourByteB>;
+    CHECK_FALSE(V::is_niche_optimized);
+    CHECK(std::is_same_v<V::Discriminant, std::uint32_t>);
+    CHECK(sizeof(V) == 8); // unchanged from the narrow-tag scheme: 4 (tag) + 4 (payload)
+    CHECK(alignof(V) == 4);
+
+    CHECK(niches::Niche<V>::has_niche);
+    CHECK(niches::Niche<V>::range.width == 4);
+    CHECK(niches::available(niches::Niche<V>::range) == 4294967294ULL); // 2^32 - 2, not 254
+
+    auto v = V::create<FourByteA>(FourByteA{7});
+    CHECK(v.holds<FourByteA>());
+    v.if_let<FourByteA>([](FourByteA& a) { CHECK(a.x == 7); });
+    v = V::create<FourByteB>(FourByteB{9});
+    CHECK(v.holds<FourByteB>());
+    v.if_let<FourByteB>([](FourByteB& b) { CHECK(b.y == 9); });
+}
+
+TEST_CASE("Variant<Ts...>'s discriminant does not widen when storage_align is already as tight "
+          "as the tag needs to be") {
+    // Variant<bool, char> (storage_align == 1) is exactly the case the
+    // previous test's TEST_CASE just above already covers - checked here
+    // explicitly, alongside the new widening behavior, as a reminder that
+    // max(1, 1) == 1 leaves this case correctly unaffected.
+    using V = niches::Variant<bool, char>;
+    CHECK(std::is_same_v<V::Discriminant, std::uint8_t>);
+}
+
+TEST_CASE("Variant<Ts...>'s discriminant caps at uint64_t when an alternative's alignment "
+          "exceeds it - some residual padding may remain in this rare case, but it must still "
+          "compile and function correctly") {
+    struct alignas(16) Overaligned {
+        char c[16];
+    };
+    struct AlsoOveraligned {
+        alignas(16) char c[20];
+    };
+    using V = niches::Variant<Overaligned, AlsoOveraligned>;
+    CHECK(std::is_same_v<V::Discriminant, std::uint64_t>);
+    CHECK(alignof(V) == 16);
+
+    auto v = V::create<Overaligned>(Overaligned{});
+    CHECK(v.holds<Overaligned>());
+    v = V::create<AlsoOveraligned>(AlsoOveraligned{});
+    CHECK(v.holds<AlsoOveraligned>());
+}
+
 TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() correctly across all "
           "alternatives") {
     // Shrinking index_'s storage type must not change which alternative
