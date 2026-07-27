@@ -1288,3 +1288,166 @@ TEST_CASE("Variant<Ts...>::if_let<T>() && moves a plain value alternative, with 
                                                [] { return -1; });
     CHECK(r == -1);
 }
+
+// The tests below drive one Variant instance through many mutations in a
+// row - repeated move-assignment cycling across every alternative, and
+// in-place mutation of whichever alternative is currently active - across
+// several distinct niche-optimized Variant<Ts...> shapes (donor field
+// position varying from offset 0 to mid-struct, a multi-byte niche tag,
+// and a 4-way alternative mix). Each round uses a value that changes from
+// the round before, specifically so a bug that failed to actually update
+// storage (leftover bytes from a prior round or a prior alternative
+// leaking through) would show up as a wrong value, not just an
+// accidentally-correct-looking one.
+
+TEST_CASE("Variant<Ts...> survives repeated move-assignment cycles between a donor and a "
+          "non-donor alternative without stale bytes leaking between them") {
+    using V = niches::Variant<BigWithNiche, TrackInt>;
+    CHECK(V::is_niche_optimized);
+
+    auto v = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    for (int round = 0; round < 4; ++round) {
+        v = V::create<TrackInt>(TrackInt(100 + round));
+        CHECK(v.holds<TrackInt>());
+        CHECK(v.index() == 1);
+        v.if_let<TrackInt>([&](TrackInt& t) { CHECK(t.value == 100 + round); });
+
+        v = V::create<BigWithNiche>(BigWithNiche{3.0 + round, 4.0 + round, round % 2 == 0});
+        CHECK(v.holds<BigWithNiche>());
+        CHECK(v.index() == 0);
+        v.if_let<BigWithNiche>([&](BigWithNiche& b) {
+            CHECK(b.a == doctest::Approx(3.0 + round));
+            CHECK(b.b == doctest::Approx(4.0 + round));
+            CHECK(b.flag == (round % 2 == 0));
+        });
+    }
+}
+
+TEST_CASE("Variant<Ts...> in-place mutation of the active alternative via if_let()/match() never "
+          "disturbs the discriminant or bleeds into an inactive alternative's storage") {
+    using V = niches::Variant<BigWithNiche, TrackInt>;
+
+    // Mutating the DONOR's own niche-donating field (BigWithNiche.flag)
+    // between its two legitimate values must never be confused with one
+    // of the reserved sentinel patterns beyond [0, 1].
+    auto v = V::create<BigWithNiche>(BigWithNiche{5.0, 6.0, true});
+    for (int i = 0; i < 5; ++i) {
+        bool next = (i % 2 == 0);
+        v.if_let<BigWithNiche>([&](BigWithNiche& b) { b.flag = next; });
+        CHECK(v.holds<BigWithNiche>());
+        CHECK(v.index() == 0);
+        v.if_let<BigWithNiche>([&](BigWithNiche& b) {
+            CHECK(b.flag == next);
+            CHECK(b.a == doctest::Approx(5.0));
+            CHECK(b.b == doctest::Approx(6.0));
+        });
+    }
+
+    // Mutating a NON-donor alternative's payload to extreme values must
+    // not bleed into the (adjacent-in-storage) niche tag bytes.
+    auto v2 = V::create<TrackInt>(TrackInt(1));
+    for (int i = 0; i < 5; ++i) {
+        int next = (i % 2 == 0) ? -1 : 0x7fffffff;
+        v2.match([](BigWithNiche&) {}, [&](TrackInt& t) { t.value = next; });
+        CHECK(v2.holds<TrackInt>());
+        CHECK(v2.index() == 1);
+        v2.if_let<TrackInt>([&](TrackInt& t) { CHECK(t.value == next); });
+    }
+}
+
+TEST_CASE("Variant<Ts...> mutation cycling is correct when the donor's niche sits at offset 0 - "
+          "nothing can fit before it, so only fits_around_niche's 'place after' branch is ever "
+          "exercised for the sibling") {
+    using V = niches::Variant<NicheAtStart, AfterAlt>;
+    CHECK(V::is_niche_optimized);
+
+    auto v = V::create<NicheAtStart>(NicheAtStart{true, 1.5});
+    for (int round = 0; round < 4; ++round) {
+        v = V::create<AfterAlt>(AfterAlt{
+            {static_cast<char>('a' + round), 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'}});
+        CHECK(v.holds<AfterAlt>());
+        v.if_let<AfterAlt>([&](AfterAlt& a) { CHECK(a.c[0] == static_cast<char>('a' + round)); });
+
+        v = V::create<NicheAtStart>(NicheAtStart{round % 2 == 0, 2.5 + round});
+        CHECK(v.holds<NicheAtStart>());
+        v.if_let<NicheAtStart>([&](NicheAtStart& n) {
+            CHECK(n.flag == (round % 2 == 0));
+            CHECK(n.payload == doctest::Approx(2.5 + round));
+        });
+    }
+}
+
+TEST_CASE("Variant<Ts...> mutation cycling is correct with a multi-byte (2-byte) niche tag "
+          "field, including in-place mutation of the tag field itself across several valid "
+          "values") {
+    // Values deliberately span both bytes of the 2-byte tag (anything
+    // above 255 needs the upper byte) - a value confined to the lower
+    // byte alone would still round-trip "correctly" even if a bug
+    // silently truncated every tag write to 1 byte, as long as the
+    // upper byte happened to already be zero from a previous round;
+    // confirmed by literally injecting that exact bug during development
+    // and finding this test needed exactly this fix to catch it.
+    using V = niches::Variant<WithNonZero16, SixByteAlt>;
+    CHECK(V::is_niche_optimized);
+
+    auto v = V::create<WithNonZero16>(
+        WithNonZero16{niches::NonZero<std::int16_t>::create(1000), {0, 0, 0, 0, 0, 0}});
+    for (int round = 0; round < 4; ++round) {
+        // SixByteAlt's sentinel is 0x0000 (the donor niche's own spare
+        // value wraps to 0) - switching to it right after a donor value
+        // with a non-zero upper byte means a truncated sentinel write
+        // would leave that stale non-zero upper byte behind, and
+        // holds<SixByteAlt>() below would correctly see the wrong tag.
+        v = V::create<SixByteAlt>(
+            SixByteAlt{{static_cast<char>('A' + round), 'B', 'C', 'D', 'E', 'F'}});
+        CHECK(v.holds<SixByteAlt>());
+        v.if_let<SixByteAlt>(
+            [&](SixByteAlt& s) { CHECK(s.c[0] == static_cast<char>('A' + round)); });
+
+        auto next_nz = static_cast<std::int16_t>(1000 + round * 500);
+        v = V::create<WithNonZero16>(
+            WithNonZero16{niches::NonZero<std::int16_t>::create(next_nz), {0, 0, 0, 0, 0, 0}});
+        CHECK(v.holds<WithNonZero16>());
+        v.if_let<WithNonZero16>([&](WithNonZero16& w) { CHECK(w.nz.get() == next_nz); });
+    }
+
+    for (std::int16_t val :
+         {int16_t{300}, int16_t{1500}, int16_t{4000}, int16_t{7}, int16_t{9000}}) {
+        v.if_let<WithNonZero16>(
+            [&](WithNonZero16& w) { w.nz = niches::NonZero<std::int16_t>::create(val); });
+        CHECK(v.holds<WithNonZero16>());
+        v.if_let<WithNonZero16>([&](WithNonZero16& w) { CHECK(w.nz.get() == val); });
+    }
+}
+
+TEST_CASE("Variant<Ts...> mutation cycling correctly dispatches across four distinct "
+          "alternatives sharing one donor niche, over multiple rounds") {
+    using V = niches::Variant<BiggerPayload1, BiggerPayload2, BiggerNoNiche, BiggerWithNiche>;
+    CHECK(V::is_niche_optimized);
+
+    auto v = V::create<BiggerWithNiche>(BiggerWithNiche{1, 2, 3, true});
+    for (int round = 0; round < 3; ++round) {
+        v = V::create<BiggerPayload1>(BiggerPayload1{round, round + 1, round + 2});
+        CHECK(v.holds<BiggerPayload1>());
+        CHECK(v.index() == 0);
+        v.if_let<BiggerPayload1>([&](BiggerPayload1& p) { CHECK(p.y == round + 1); });
+
+        v = V::create<BiggerPayload2>(BiggerPayload2{{static_cast<char>('a' + round), 'x', 'y'}});
+        CHECK(v.holds<BiggerPayload2>());
+        CHECK(v.index() == 1);
+        v.if_let<BiggerPayload2>(
+            [&](BiggerPayload2& p) { CHECK(p.c[0] == static_cast<char>('a' + round)); });
+
+        v = V::create<BiggerNoNiche>(BiggerNoNiche{round, 1.5 + round});
+        CHECK(v.holds<BiggerNoNiche>());
+        CHECK(v.index() == 2);
+        v.if_let<BiggerNoNiche>(
+            [&](BiggerNoNiche& n) { CHECK(n.b == doctest::Approx(1.5 + round)); });
+
+        v = V::create<BiggerWithNiche>(
+            BiggerWithNiche{double(round), round + 1.0, round + 2.0, round % 2 == 0});
+        CHECK(v.holds<BiggerWithNiche>());
+        CHECK(v.index() == 3);
+        v.if_let<BiggerWithNiche>([&](BiggerWithNiche& b) { CHECK(b.flag == (round % 2 == 0)); });
+    }
+}
