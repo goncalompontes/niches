@@ -20,8 +20,8 @@ int main() {
     std::printf("  sizeof(Option<bool>) = %zu (is_niche_optimized = %d)\n",
                 sizeof(niches::Option<bool>), (int)niches::Option<bool>::is_niche_optimized);
 
-    auto some = niches::Option<bool>::create(true);
-    auto none = niches::Option<bool>::empty();
+    auto some = niches::Option<bool>(std::in_place, true);
+    auto none = niches::Option<bool>();
     some.if_some(
         [](bool& b) { std::printf("  some.has_value() = 1, some's value = %d\n", (int)b); });
     std::printf("  none.has_value() = %d\n", (int)none.has_value());
@@ -36,13 +36,13 @@ int main() {
 
     section("Option<T&>: a niche-aware optional reference, pointer-sized");
     int x = 5;
-    auto maybe_ref = niches::Option<int&>::create(x);
+    auto maybe_ref = niches::Option<int&>(std::in_place, x);
     std::printf("  sizeof(Option<int&>) = %zu, sizeof(void*) = %zu\n", sizeof(niches::Option<int&>),
                 sizeof(void*));
     maybe_ref.if_some([](int& r) { r = 99; });
     std::printf("  x = %d (mutated through the Option's own reference)\n", x);
 
-    auto no_ref = niches::Option<int&>::empty();
+    auto no_ref = niches::Option<int&>();
     std::printf("  no_ref.has_value() = %d\n", (int)no_ref.has_value());
 
     section("match() reads Some/None with a closure for each, returning a unified value - the "
@@ -50,8 +50,8 @@ int main() {
     auto describe = [](niches::Option<int>& opt) {
         return opt.match([](int& i) { return i; }, [] { return -1; });
     };
-    auto some_int = niches::Option<int>::create(7);
-    auto none_int = niches::Option<int>::empty();
+    auto some_int = niches::Option<int>(std::in_place, 7);
+    auto none_int = niches::Option<int>();
     std::printf("  some_int.match(...) = %d, none_int.match(...) = %d\n", describe(some_int),
                 describe(none_int));
 

@@ -317,7 +317,7 @@ namespace fuzz_probes {
         niches::NonZero<std::int32_t> nz;
         std::int64_t tag;
         static MultiByteNiche32 make(std::int64_t t) {
-            return {niches::NonZero<std::int32_t>::create(1), t};
+            return {niches::NonZero<std::int32_t>(1), t};
         }
     };
 
@@ -326,7 +326,7 @@ namespace fuzz_probes {
         niches::NonZero<std::int16_t> nz;
         std::int64_t tag;
         static MultiByteNiche16 make(std::int64_t t) {
-            return {niches::NonZero<std::int16_t>::create(1), t};
+            return {niches::NonZero<std::int16_t>(1), t};
         }
     };
 
@@ -338,7 +338,7 @@ namespace fuzz_probes {
         niches::Variant<bool, int> inner;
         std::int64_t tag;
         static NestedVariantNiche make(std::int64_t t) {
-            return {{}, niches::Variant<bool, int>::create<bool>(true), t};
+            return {{}, niches::Variant<bool, int>(std::in_place_type<bool>, true), t};
         }
     };
 
@@ -350,15 +350,15 @@ namespace fuzz_probes {
         niches::Variant<NicheAtEnd, SmallNoNiche> inner;
         std::int64_t tag;
         static NestedNicheOptimizedVariant make(std::int64_t t) {
-            return {
-                {},
-                niches::Variant<NicheAtEnd, SmallNoNiche>::create<SmallNoNiche>(SmallNoNiche{7}),
-                t};
+            return {{},
+                    niches::Variant<NicheAtEnd, SmallNoNiche>(std::in_place_type<SmallNoNiche>,
+                                                              SmallNoNiche{7}),
+                    t};
         }
     };
 
     template <typename V, typename Active> void exercise_one(std::int64_t tag) {
-        auto v = V::template create<Active>(Active::make(tag));
+        auto v = V(std::in_place_type<Active>, Active::make(tag));
         CHECK(v.template holds<Active>());
         using TagType = decltype(std::declval<Active>().tag);
         v.template if_let<Active>([&](Active& a) { CHECK(a.tag == static_cast<TagType>(tag)); });
@@ -371,8 +371,8 @@ namespace fuzz_probes {
 
     template <typename V, typename From, typename To> void check_move_assign_pair() {
         if constexpr (!std::is_same_v<From, To>) {
-            auto a = V::template create<From>(From::make(1));
-            auto b = V::template create<To>(To::make(2));
+            auto a = V(std::in_place_type<From>, From::make(1));
+            auto b = V(std::in_place_type<To>, To::make(2));
             a = std::move(b);
             CHECK(a.template holds<To>());
             using TagType = decltype(std::declval<To>().tag);
@@ -464,7 +464,7 @@ TEST_CASE("Niche<bool> claims the one spare byte value") {
 }
 
 TEST_CASE("NonZero<T> stores and returns its value") {
-    auto n = niches::NonZero<int>::create(5);
+    auto n = niches::NonZero<int>(5);
     CHECK(n.get() == 5);
 }
 
@@ -478,7 +478,7 @@ TEST_CASE("Niche<NonZero<T>> excludes exactly the all-zero bit pattern") {
 
 TEST_CASE("NonNull<T> stores and returns its pointer") {
     auto value = 7;
-    auto n = niches::NonNull<int>::create(&value);
+    auto n = niches::NonNull<int>(&value);
     CHECK(n.get() == &value);
 }
 
@@ -672,17 +672,17 @@ TEST_CASE("Niche<T> never treats a virtual base as a niche candidate") {
 }
 
 TEST_CASE("Variant<Ts...> holds and returns any one of several distinct payload types") {
-    auto v1 = niches::Variant<bool, int, Custom>::create<int>(42);
+    auto v1 = niches::Variant<bool, int, Custom>(std::in_place_type<int>, 42);
     CHECK(v1.holds<int>());
     CHECK(v1.index() == 1);
     v1.if_let<int>([](int& i) { CHECK(i == 42); });
 
-    auto v2 = niches::Variant<bool, int, Custom>::create<bool>(true);
+    auto v2 = niches::Variant<bool, int, Custom>(std::in_place_type<bool>, true);
     CHECK(v2.holds<bool>());
     CHECK(v2.index() == 0);
     v2.if_let<bool>([](bool& b) { CHECK(b == true); });
 
-    auto v3 = niches::Variant<bool, int, Custom>::create<Custom>(Custom{7, 3.14});
+    auto v3 = niches::Variant<bool, int, Custom>(std::in_place_type<Custom>, Custom{7, 3.14});
     CHECK(v3.holds<Custom>());
     CHECK(v3.index() == 2);
     v3.if_let<Custom>([](Custom& c) {
@@ -692,7 +692,7 @@ TEST_CASE("Variant<Ts...> holds and returns any one of several distinct payload 
 }
 
 TEST_CASE("Variant<Ts...> move construction transfers the active alternative") {
-    auto v1 = niches::Variant<bool, int, Custom>::create<Custom>(Custom{7, 3.14});
+    auto v1 = niches::Variant<bool, int, Custom>(std::in_place_type<Custom>, Custom{7, 3.14});
     auto v2 = std::move(v1);
     CHECK(v2.holds<Custom>());
     v2.if_let<Custom>([](Custom& c) { CHECK(c.a == 7); });
@@ -701,7 +701,7 @@ TEST_CASE("Variant<Ts...> move construction transfers the active alternative") {
 TEST_CASE("Variant<Ts...> destroys only its active alternative, exactly once") {
     using V = niches::Variant<TrackBool, TrackInt>;
     {
-        auto v = V::create<TrackInt>(TrackInt(42));
+        auto v = V(std::in_place_type<TrackInt>, TrackInt(42));
         TrackInt::int_destroyed = 0;
         TrackBool::bool_destroyed = 0;
     } // v's own destructor runs here
@@ -711,8 +711,8 @@ TEST_CASE("Variant<Ts...> destroys only its active alternative, exactly once") {
 
 TEST_CASE("Variant<Ts...> move-assignment destroys the old alternative, not the new one") {
     using V = niches::Variant<TrackBool, TrackInt>;
-    auto a = V::create<TrackBool>(TrackBool(true));
-    auto b = V::create<TrackInt>(TrackInt(7));
+    auto a = V(std::in_place_type<TrackBool>, TrackBool(true));
+    auto b = V(std::in_place_type<TrackInt>, TrackInt(7));
     TrackInt::int_destroyed = 0;
     TrackBool::bool_destroyed = 0;
 
@@ -796,7 +796,7 @@ TEST_CASE("Variant<Ts...> nests correctly, and the outer Variant is itself niche
     using Inner = niches::Variant<bool, int>;
     using Outer = niches::Variant<Inner, BiggerWithNiche>;
 
-    auto v = Outer::create<Inner>(Inner::create<bool>(true));
+    auto v = Outer(std::in_place_type<Inner>, Inner(std::in_place_type<bool>, true));
     CHECK(v.holds<Inner>());
     v.if_let<Inner>([](Inner& inner) {
         CHECK(inner.holds<bool>());
@@ -831,7 +831,7 @@ TEST_CASE("Variant<Ts...> nests correctly even when the outer stays tagged, stil
     using Inner = niches::Variant<bool, int>;
     using Outer = niches::Variant<Inner, NoNicheAtAll>;
 
-    auto v = Outer::create<NoNicheAtAll>(NoNicheAtAll{1, 2});
+    auto v = Outer(std::in_place_type<NoNicheAtAll>, NoNicheAtAll{1, 2});
     CHECK(v.holds<NoNicheAtAll>());
     v.if_let<NoNicheAtAll>([](NoNicheAtAll& n) {
         CHECK(n.x == 1);
@@ -856,22 +856,22 @@ TEST_CASE("Variant<Ts...> dispatches correctly across a donor plus three distinc
     CHECK(V::is_niche_optimized);
     CHECK(sizeof(V) == sizeof(BiggerWithNiche));
 
-    auto v0 = V::create<BiggerPayload1>(BiggerPayload1{1, 2, 3});
+    auto v0 = V(std::in_place_type<BiggerPayload1>, BiggerPayload1{1, 2, 3});
     CHECK(v0.holds<BiggerPayload1>());
     v0.if_let<BiggerPayload1>([](BiggerPayload1& p) { CHECK(p.y == 2); });
     CHECK(v0.index() == 0);
 
-    auto v1 = V::create<BiggerPayload2>(BiggerPayload2{{'a', 'b', 'c'}});
+    auto v1 = V(std::in_place_type<BiggerPayload2>, BiggerPayload2{{'a', 'b', 'c'}});
     CHECK(v1.holds<BiggerPayload2>());
     v1.if_let<BiggerPayload2>([](BiggerPayload2& p) { CHECK(p.c[1] == 'b'); });
     CHECK(v1.index() == 1);
 
-    auto v2 = V::create<BiggerNoNiche>(BiggerNoNiche{9, 2.5});
+    auto v2 = V(std::in_place_type<BiggerNoNiche>, BiggerNoNiche{9, 2.5});
     CHECK(v2.holds<BiggerNoNiche>());
     v2.if_let<BiggerNoNiche>([](BiggerNoNiche& n) { CHECK(n.b == doctest::Approx(2.5)); });
     CHECK(v2.index() == 2);
 
-    auto v3 = V::create<BiggerWithNiche>(BiggerWithNiche{1, 2, 3, true});
+    auto v3 = V(std::in_place_type<BiggerWithNiche>, BiggerWithNiche{1, 2, 3, true});
     CHECK(v3.holds<BiggerWithNiche>());
     v3.if_let<BiggerWithNiche>([](BiggerWithNiche& w) { CHECK(w.flag == true); });
     CHECK(v3.index() == 3);
@@ -890,8 +890,8 @@ TEST_CASE("Variant<Ts...> move-assignment through niche-optimized storage destro
     using V = niches::Variant<BigWithNiche, TrackInt>;
     CHECK(V::is_niche_optimized);
 
-    auto a = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
-    auto b = V::create<TrackInt>(TrackInt(7));
+    auto a = V(std::in_place_type<BigWithNiche>, BigWithNiche{1.0, 2.0, true});
+    auto b = V(std::in_place_type<TrackInt>, TrackInt(7));
     TrackInt::int_destroyed = 0;
 
     a = std::move(b);
@@ -905,7 +905,7 @@ TEST_CASE("Variant<T> with a single alternative reduces to exactly that alternat
     CHECK(V::is_niche_optimized);
     CHECK(sizeof(V) == sizeof(SoloAlt));
 
-    auto v = V::create<SoloAlt>(SoloAlt{42, true});
+    auto v = V(std::in_place_type<SoloAlt>, SoloAlt{42, true});
     CHECK(v.holds<SoloAlt>());
     v.if_let<SoloAlt>([](SoloAlt& s) { CHECK(s.x == 42); });
     CHECK(v.index() == 0);
@@ -929,7 +929,7 @@ TEST_CASE("Variant<T> with a single alternative that has NO niche of its own sti
     CHECK(V::is_niche_optimized);
     CHECK(sizeof(V) == sizeof(int));
 
-    auto v = V::create<int>(42);
+    auto v = V(std::in_place_type<int>, 42);
     CHECK(v.holds<int>());
     CHECK(v.index() == 0);
     v.match([](int& i) { CHECK(i == 42); });
@@ -956,7 +956,7 @@ TEST_CASE("a struct containing a Variant<T> member where T has no niche of its o
 
 TEST_CASE("Variant<Ts...> const-qualified if_let<T>() returns the active alternative") {
     using V = niches::Variant<int, bool>;
-    const V v = V::create<int>(99);
+    const V v = V(std::in_place_type<int>, 99);
     CHECK(v.holds<int>());
     v.if_let<int>([](const int& i) { CHECK(i == 99); });
 }
@@ -970,14 +970,15 @@ TEST_CASE("Variant<Ts...> places a non-donor alternative after the niche field w
     using V = niches::Variant<NicheAtStart, AfterAlt>;
     CHECK(V::is_niche_optimized);
 
-    auto v1 = V::create<AfterAlt>(AfterAlt{{'x', 'y', 'z', '1', '2', '3', '4', '5', '6', '7'}});
+    auto v1 = V(std::in_place_type<AfterAlt>,
+                AfterAlt{{'x', 'y', 'z', '1', '2', '3', '4', '5', '6', '7'}});
     CHECK(v1.holds<AfterAlt>());
     v1.if_let<AfterAlt>([](AfterAlt& a) {
         CHECK(a.c[3] == '1');
         CHECK(a.c[9] == '7');
     });
 
-    auto v2 = V::create<NicheAtStart>(NicheAtStart{false, 3.25});
+    auto v2 = V(std::in_place_type<NicheAtStart>, NicheAtStart{false, 3.25});
     CHECK(v2.holds<NicheAtStart>());
     v2.if_let<NicheAtStart>([](NicheAtStart& n) { CHECK(n.payload == doctest::Approx(3.25)); });
 }
@@ -990,12 +991,12 @@ TEST_CASE("Variant<Ts...> reads and writes a multi-byte niche tag correctly") {
     using V = niches::Variant<WithNonZero16, SixByteAlt>;
     CHECK(V::is_niche_optimized);
 
-    auto v1 = V::create<WithNonZero16>(
-        WithNonZero16{niches::NonZero<std::int16_t>::create(5), {0, 0, 0, 0, 0, 0}});
+    auto v1 = V(std::in_place_type<WithNonZero16>,
+                WithNonZero16{niches::NonZero<std::int16_t>(5), {0, 0, 0, 0, 0, 0}});
     CHECK(v1.holds<WithNonZero16>());
     v1.if_let<WithNonZero16>([](WithNonZero16& w) { CHECK(w.nz.get() == 5); });
 
-    auto v2 = V::create<SixByteAlt>(SixByteAlt{{'a', 'b', 'c', 'd', 'e', 'f'}});
+    auto v2 = V(std::in_place_type<SixByteAlt>, SixByteAlt{{'a', 'b', 'c', 'd', 'e', 'f'}});
     CHECK(v2.holds<SixByteAlt>());
     v2.if_let<SixByteAlt>([](SixByteAlt& s) { CHECK(s.c[5] == 'f'); });
     CHECK_FALSE(v2.holds<WithNonZero16>());
@@ -1047,10 +1048,10 @@ TEST_CASE("Variant<Ts...>'s discriminant widens to absorb alignment padding inst
     CHECK(niches::Niche<V>::range.width == 4);
     CHECK(niches::available(niches::Niche<V>::range) == 4294967294ULL); // 2^32 - 2, not 254
 
-    auto v = V::create<FourByteA>(FourByteA{7});
+    auto v = V(std::in_place_type<FourByteA>, FourByteA{7});
     CHECK(v.holds<FourByteA>());
     v.if_let<FourByteA>([](FourByteA& a) { CHECK(a.x == 7); });
-    v = V::create<FourByteB>(FourByteB{9});
+    v = V(std::in_place_type<FourByteB>, FourByteB{9});
     CHECK(v.holds<FourByteB>());
     v.if_let<FourByteB>([](FourByteB& b) { CHECK(b.y == 9); });
 }
@@ -1078,9 +1079,9 @@ TEST_CASE("Variant<Ts...>'s discriminant caps at uint64_t when an alternative's 
     CHECK(std::is_same_v<V::Discriminant, std::uint64_t>);
     CHECK(alignof(V) == 16);
 
-    auto v = V::create<Overaligned>(Overaligned{});
+    auto v = V(std::in_place_type<Overaligned>, Overaligned{});
     CHECK(v.holds<Overaligned>());
-    v = V::create<AlsoOveraligned>(AlsoOveraligned{});
+    v = V(std::in_place_type<AlsoOveraligned>, AlsoOveraligned{});
     CHECK(v.holds<AlsoOveraligned>());
 }
 
@@ -1111,7 +1112,7 @@ TEST_CASE("Variant<Ts...>'s discriminant niche still holds() and destroys() corr
     // discriminant type change itself, independent of the niche exposure.
     using V = niches::Variant<TrackBool, TrackInt>;
     {
-        auto v = V::create<TrackInt>(TrackInt(7));
+        auto v = V(std::in_place_type<TrackInt>, TrackInt(7));
         TrackInt::int_destroyed = 0;
         TrackBool::bool_destroyed = 0;
         CHECK(v.holds<TrackInt>());
@@ -1131,14 +1132,15 @@ TEST_CASE("is_alternative_v/all_distinct_v report correctly - checked directly, 
     CHECK(true);
 }
 
-TEST_CASE("Variant<Ts...>::create<T> constructs in place from arbitrary constructor arguments") {
+TEST_CASE("Variant<Ts...>'s std::in_place_type_t<T> constructor builds in place from "
+          "arbitrary constructor arguments") {
     struct Point {
         int x, y;
         Point(int x_, int y_) : x(x_), y(y_) {
         }
     };
     using V = niches::Variant<Point, bool>;
-    auto v = V::create<Point>(3, 4);
+    auto v = V(std::in_place_type<Point>, 3, 4);
     CHECK(v.holds<Point>());
     v.if_let<Point>([](Point& p) {
         CHECK(p.x == 3);
@@ -1146,7 +1148,8 @@ TEST_CASE("Variant<Ts...>::create<T> constructs in place from arbitrary construc
     });
 }
 
-TEST_CASE("Variant<Ts...>::create<T> supports a move-only alternative via forwarding, no copy") {
+TEST_CASE("Variant<Ts...>'s std::in_place_type_t<T> constructor supports a move-only "
+          "alternative via forwarding, no copy") {
     struct MoveOnly {
         int value;
         explicit MoveOnly(int v) : value(v) {
@@ -1155,20 +1158,28 @@ TEST_CASE("Variant<Ts...>::create<T> supports a move-only alternative via forwar
         MoveOnly(MoveOnly&&) = default;
     };
     using V = niches::Variant<MoveOnly, bool>;
-    auto v = V::create<MoveOnly>(7);
+    auto v = V(std::in_place_type<MoveOnly>, 7);
     v.if_let<MoveOnly>([](MoveOnly& m) { CHECK(m.value == 7); });
     auto moved = std::move(v);
     moved.if_let<MoveOnly>([](MoveOnly& m) { CHECK(m.value == 7); });
 }
 
-TEST_CASE("Variant<Ts...>::create noexcept honestly reflects both T's own construction and "
-          "Variant's own move constructor, not just T's construction") {
-    // Found during development: create<T>() returns Variant by value, and
-    // NRVO is never guaranteed by the standard - if the compiler doesn't
-    // elide it, Variant's own move constructor genuinely runs and could
-    // throw if some OTHER Ts... has a throwing move, even when T itself
-    // constructs without throwing. A first version of this noexcept spec
-    // only checked T's own constructibility and was wrong.
+TEST_CASE("Variant<Ts...>'s std::in_place_type_t<T> constructor's noexcept honestly reflects "
+          "only T's own construction - unlike the old create<T> static factory it replaced, it "
+          "does NOT need to also account for Variant's own move constructor") {
+    // The old create<T> static factory returned Variant by value, and
+    // NRVO was never guaranteed by the standard - if the compiler didn't
+    // elide it, Variant's own move constructor genuinely ran and could
+    // throw if some OTHER Ts... had a throwing move, even when T itself
+    // constructed without throwing - so its noexcept spec had to AND in
+    // (is_nothrow_move_constructible_v<Ts> && ...) to stay honest.
+    //
+    // A real constructor has no such step: it builds T directly into
+    // its own storage_ via construct<T>, never through a temporary
+    // Variant that then gets move-constructed into place - so the
+    // ThrowingMove case below is now noexcept (a genuine improvement,
+    // not an oversight): its move ctor being throwing is simply
+    // irrelevant to a call path that never invokes it.
     struct ThrowingMove {
         ThrowingMove() = default;
         ThrowingMove(ThrowingMove&&) noexcept(false) {
@@ -1179,10 +1190,26 @@ TEST_CASE("Variant<Ts...>::create noexcept honestly reflects both T's own constr
         NothrowMove(NothrowMove&&) noexcept {
         }
     };
+    // T's own CONSTRUCTION (as opposed to its move) is what the
+    // constructor's noexcept spec actually tracks - these two types
+    // isolate that: same-shaped types, differing only in whether their
+    // (single-int-argument) constructor itself is declared noexcept.
+    struct ThrowingConstruct {
+        explicit ThrowingConstruct(int) noexcept(false) {
+        }
+    };
+    struct NothrowConstruct {
+        explicit NothrowConstruct(int) noexcept {
+        }
+    };
     static_assert(!std::is_nothrow_move_constructible_v<niches::Variant<ThrowingMove, int>>);
     static_assert(std::is_nothrow_move_constructible_v<niches::Variant<NothrowMove, int>>);
-    static_assert(!noexcept(niches::Variant<ThrowingMove, int>::create<ThrowingMove>()));
-    static_assert(noexcept(niches::Variant<NothrowMove, int>::create<NothrowMove>()));
+    static_assert(noexcept(niches::Variant<ThrowingMove, int>(std::in_place_type<ThrowingMove>)));
+    static_assert(noexcept(niches::Variant<NothrowMove, int>(std::in_place_type<NothrowMove>)));
+    static_assert(!noexcept(
+        niches::Variant<ThrowingConstruct, int>(std::in_place_type<ThrowingConstruct>, 1)));
+    static_assert(
+        noexcept(niches::Variant<NothrowConstruct, int>(std::in_place_type<NothrowConstruct>, 1)));
     CHECK(true);
 }
 
@@ -1194,7 +1221,7 @@ TEST_CASE("Variant<Ts...>::emplace<T> rebuilds the same alternative in place, fo
         }
     };
     using V = niches::Variant<Point, bool>;
-    auto v = V::create<Point>(3, 4);
+    auto v = V(std::in_place_type<Point>, 3, 4);
     auto& ref = v.emplace<Point>(5, 6);
     CHECK(v.holds<Point>());
     CHECK(ref.x == 5);
@@ -1208,7 +1235,7 @@ TEST_CASE("Variant<Ts...>::emplace<T> rebuilds the same alternative in place, fo
 TEST_CASE("Variant<Ts...>::emplace<T> switches to a different alternative, destroying the old "
           "value exactly once and never touching the new one") {
     using V = niches::Variant<TrackBool, TrackInt>;
-    auto v = V::create<TrackBool>(TrackBool(true));
+    auto v = V(std::in_place_type<TrackBool>, TrackBool(true));
     TrackInt::int_destroyed = 0;
     TrackBool::bool_destroyed = 0;
 
@@ -1227,7 +1254,7 @@ TEST_CASE("Variant<Ts...>::emplace<T> works identically through niche-optimized 
           "switching between the donor and a non-donor alternative") {
     using V = niches::Variant<BigWithNiche, SmallAlt>;
     static_assert(V::is_niche_optimized);
-    auto v = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    auto v = V(std::in_place_type<BigWithNiche>, BigWithNiche{1.0, 2.0, true});
     v.emplace<SmallAlt>(SmallAlt{9});
     CHECK(v.holds<SmallAlt>());
     v.if_let<SmallAlt>([](SmallAlt& s) { CHECK(s.x == 9); });
@@ -1245,7 +1272,7 @@ TEST_CASE("Variant<Ts...>::emplace<T> on a reference alternative rebinds to the 
     using V = niches::Variant<int&, bool>;
     int a = 1;
     int b = 2;
-    auto v = V::create<int&>(a);
+    auto v = V(std::in_place_type<int&>, a);
     auto& ref = v.emplace<int&>(b);
     CHECK(&ref == &b);
     v.if_let<int&>([&](int& r) { CHECK(&r == &b); });
@@ -1272,7 +1299,7 @@ TEST_CASE("Variant<Ts...>::emplace<T> stays exception-safe when T's constructor 
     using V = niches::Variant<bool, Thrower>;
     static_assert(V::Layout::needs_valueless);
 
-    auto v = V::create<bool>(true);
+    auto v = V(std::in_place_type<bool>, true);
     CHECK_THROWS_AS(v.emplace<Thrower>(true), std::runtime_error);
     CHECK(v.valueless_by_exception());
     CHECK(v.index() == niches::variant_npos);
@@ -1287,7 +1314,7 @@ TEST_CASE("Variant<Ts...> holds a T& alternative, preserving referent identity t
           "move") {
     using V = niches::Variant<int&, double>;
     int x = 99;
-    auto v = V::create<int&>(x);
+    auto v = V(std::in_place_type<int&>, x);
     CHECK(v.holds<int&>());
     v.if_let<int&>([&](int& r) { CHECK(&r == &x); });
 
@@ -1305,7 +1332,7 @@ TEST_CASE("Variant<Ts...> holds a T&& alternative via the safe pattern (bind to 
           "then pass that)") {
     using V = niches::Variant<int&&, double>;
     int y = 5;
-    auto v = V::create<int&&>(std::move(y));
+    auto v = V(std::in_place_type<int&&>, std::move(y));
     CHECK(v.holds<int&&>());
     v.if_let<int&&>([&](int& r) { CHECK(&r == &y); });
 }
@@ -1315,7 +1342,7 @@ TEST_CASE("Variant<Ts...> destroying a reference alternative is a correct no-op 
     using V = niches::Variant<int&, bool>;
     int w = 1;
     {
-        auto v = V::create<int&>(w);
+        auto v = V(std::in_place_type<int&>, w);
         (void)v;
     } // v destroyed here - must not touch w at all
     CHECK(w == 1);
@@ -1333,11 +1360,11 @@ TEST_CASE("Variant<Ts...> places a reference alternative as a non-donor sibling 
     CHECK(sizeof(V) == sizeof(BigWithNiche));
 
     int z = 3;
-    auto v = V::create<int&>(z);
+    auto v = V(std::in_place_type<int&>, z);
     CHECK(v.holds<int&>());
     v.if_let<int&>([&](int& r) { CHECK(&r == &z); });
 
-    auto v2 = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    auto v2 = V(std::in_place_type<BigWithNiche>, BigWithNiche{1.0, 2.0, true});
     CHECK(v2.holds<BigWithNiche>());
     v2.if_let<BigWithNiche>([](BigWithNiche& b) { CHECK(b.flag == true); });
 }
@@ -1351,8 +1378,8 @@ TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args
     // parameter caused previously.
     using V = niches::Variant<TrackInt, TrackBool>;
     {
-        auto a = V::create<TrackInt>(1);
-        auto b = V::create<TrackBool>(true);
+        auto a = V(std::in_place_type<TrackInt>, 1);
+        auto b = V(std::in_place_type<TrackBool>, true);
         TrackInt::int_destroyed = 0;
         TrackBool::bool_destroyed = 0;
 
@@ -1368,7 +1395,7 @@ TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args
         // whose nothrow-ness can't be proven) - a real, one-time extra
         // move+destroy of that temporary, unrelated to the
         // move-assignment this test is actually about.
-        auto d = V::create<TrackBool>(false);
+        auto d = V(std::in_place_type<TrackBool>, false);
         TrackBool::bool_destroyed = 0;
         d = std::move(c);
         CHECK(TrackInt::int_destroyed == 0);
@@ -1380,7 +1407,7 @@ TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args
 TEST_CASE("Variant<Ts...>::if_let<T>() on the wrong alternative silently does nothing instead of "
           "triggering UB - the closure-based replacement for the removed assert-then-UB get<T>()") {
     using V = niches::Variant<int, bool>;
-    auto v = V::create<int>(42);
+    auto v = V(std::in_place_type<int>, 42);
     CHECK(v.holds<int>());
 
     bool wrong_fired = false;
@@ -1409,7 +1436,7 @@ TEST_CASE("Variant<Ts...>::match() dispatches via overload-set resolution: a typ
           "over a generic catch-all when both are present") {
     using V = niches::Variant<Custom, int>;
 
-    auto v1 = V::create<Custom>(Custom{7, 3.14});
+    auto v1 = V(std::in_place_type<Custom>, Custom{7, 3.14});
     auto r1 = v1.match([](Custom& c) { return c.a; }, [](auto&) { return -1; });
     CHECK(r1 == 7);
 
@@ -1419,7 +1446,7 @@ TEST_CASE("Variant<Ts...>::match() dispatches via overload-set resolution: a typ
     // guard against also being instantiated with a const-qualified
     // argument (see match()'s own doc comment for the &/const&/&& overload
     // trio this replaced, which did have that problem).
-    auto v2 = V::create<int>(9);
+    auto v2 = V(std::in_place_type<int>, 9);
     auto r2 = v2.match([](Custom&) { return -1; }, [](auto& x) { return int(x *= 10); });
     CHECK(r2 == 90);
     CHECK(v2.match([](Custom&) { return -1; }, [](int& x) { return x; }) == 90);
@@ -1429,7 +1456,7 @@ TEST_CASE("Variant<Ts...>::match() and if_let<T>()'s then/else form accept a mut
           "closure on a mutable Variant - confirming the &/const& sharp edge documented on "
           "match() is actually fixed, not just worked around") {
     using V = niches::Variant<Custom, int>;
-    auto v = V::create<int>(9);
+    auto v = V(std::in_place_type<int>, 9);
 
     auto r1 = v.match([](Custom&) { return -1; },
                       [](auto& x) {
@@ -1452,7 +1479,7 @@ TEST_CASE("Variant<Ts...>::match() and if_let<T>()'s then/else form accept a mut
 TEST_CASE("Variant<Ts...>::match() correctly dispatches to a reference-typed alternative") {
     using V = niches::Variant<int&, Custom>;
     int counter = 10;
-    auto v = V::create<int&>(counter);
+    auto v = V(std::in_place_type<int&>, counter);
 
     auto r = v.match([](int& i) { return i; }, [](Custom&) { return -1; });
     CHECK(r == 10);
@@ -1479,7 +1506,7 @@ TEST_CASE("Variant<Ts...>::match() && moves a plain value alternative out of sto
     };
     using V = niches::Variant<MoveTracker, Custom>;
 
-    auto v = V::create<MoveTracker>(42);
+    auto v = V(std::in_place_type<MoveTracker>, 42);
     auto id = std::move(v).match(
         [](MoveTracker&& mt) {
             MoveTracker taken = std::move(mt);
@@ -1489,8 +1516,8 @@ TEST_CASE("Variant<Ts...>::match() && moves a plain value alternative out of sto
     CHECK(id == 42);
     v.match([](MoveTracker& mt) { CHECK(mt.moved_from); }, [](Custom&) {});
 
-    auto id2 = V::create<MoveTracker>(7).match([](MoveTracker&& mt) { return mt.id; },
-                                               [](Custom&&) { return -1; });
+    auto id2 = V(std::in_place_type<MoveTracker>, 7)
+                   .match([](MoveTracker&& mt) { return mt.id; }, [](Custom&&) { return -1; });
     CHECK(id2 == 7);
 }
 
@@ -1499,7 +1526,7 @@ TEST_CASE("Variant<Ts...>::match() && leaves a reference-typed alternative as th
           "never owned") {
     using V = niches::Variant<int&, double>;
     int x = 99;
-    auto v = V::create<int&>(x);
+    auto v = V(std::in_place_type<int&>, x);
     auto r =
         std::move(v).match([&](int& r) { return &r == &x ? 1 : 0; }, [](double&&) { return -1; });
     CHECK(r == 1);
@@ -1516,12 +1543,12 @@ TEST_CASE("Variant<Ts...>::if_let<T>() && moves a plain value alternative, with 
     };
     using V = niches::Variant<MoveTracker, bool>;
 
-    auto v1 = V::create<MoveTracker>(55);
+    auto v1 = V(std::in_place_type<MoveTracker>, 55);
     int taken = -1;
     std::move(v1).if_let<MoveTracker>([&](MoveTracker&& mt) { taken = mt.id; });
     CHECK(taken == 55);
 
-    auto v2 = V::create<bool>(true);
+    auto v2 = V(std::in_place_type<bool>, true);
     auto r = std::move(v2).if_let<MoveTracker>([](MoveTracker&& mt) { return mt.id; },
                                                [] { return -1; });
     CHECK(r == -1);
@@ -1543,14 +1570,15 @@ TEST_CASE("Variant<Ts...> survives repeated move-assignment cycles between a don
     using V = niches::Variant<BigWithNiche, TrackInt>;
     CHECK(V::is_niche_optimized);
 
-    auto v = V::create<BigWithNiche>(BigWithNiche{1.0, 2.0, true});
+    auto v = V(std::in_place_type<BigWithNiche>, BigWithNiche{1.0, 2.0, true});
     for (int round = 0; round < 4; ++round) {
-        v = V::create<TrackInt>(TrackInt(100 + round));
+        v = V(std::in_place_type<TrackInt>, TrackInt(100 + round));
         CHECK(v.holds<TrackInt>());
         CHECK(v.index() == 1);
         v.if_let<TrackInt>([&](TrackInt& t) { CHECK(t.value == 100 + round); });
 
-        v = V::create<BigWithNiche>(BigWithNiche{3.0 + round, 4.0 + round, round % 2 == 0});
+        v = V(std::in_place_type<BigWithNiche>,
+              BigWithNiche{3.0 + round, 4.0 + round, round % 2 == 0});
         CHECK(v.holds<BigWithNiche>());
         CHECK(v.index() == 0);
         v.if_let<BigWithNiche>([&](BigWithNiche& b) {
@@ -1568,7 +1596,7 @@ TEST_CASE("Variant<Ts...> in-place mutation of the active alternative via if_let
     // Mutating the DONOR's own niche-donating field (BigWithNiche.flag)
     // between its two legitimate values must never be confused with one
     // of the reserved sentinel patterns beyond [0, 1].
-    auto v = V::create<BigWithNiche>(BigWithNiche{5.0, 6.0, true});
+    auto v = V(std::in_place_type<BigWithNiche>, BigWithNiche{5.0, 6.0, true});
     for (int i = 0; i < 5; ++i) {
         bool next = (i % 2 == 0);
         v.if_let<BigWithNiche>([&](BigWithNiche& b) { b.flag = next; });
@@ -1583,7 +1611,7 @@ TEST_CASE("Variant<Ts...> in-place mutation of the active alternative via if_let
 
     // Mutating a NON-donor alternative's payload to extreme values must
     // not bleed into the (adjacent-in-storage) niche tag bytes.
-    auto v2 = V::create<TrackInt>(TrackInt(1));
+    auto v2 = V(std::in_place_type<TrackInt>, TrackInt(1));
     for (int i = 0; i < 5; ++i) {
         int next = (i % 2 == 0) ? -1 : 0x7fffffff;
         v2.match([](BigWithNiche&) {}, [&](TrackInt& t) { t.value = next; });
@@ -1599,14 +1627,14 @@ TEST_CASE("Variant<Ts...> mutation cycling is correct when the donor's niche sit
     using V = niches::Variant<NicheAtStart, AfterAlt>;
     CHECK(V::is_niche_optimized);
 
-    auto v = V::create<NicheAtStart>(NicheAtStart{true, 1.5});
+    auto v = V(std::in_place_type<NicheAtStart>, NicheAtStart{true, 1.5});
     for (int round = 0; round < 4; ++round) {
-        v = V::create<AfterAlt>(AfterAlt{
-            {static_cast<char>('a' + round), 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'}});
+        v = V(std::in_place_type<AfterAlt>, AfterAlt{{static_cast<char>('a' + round), 'b', 'c', 'd',
+                                                      'e', 'f', 'g', 'h', 'i', 'j'}});
         CHECK(v.holds<AfterAlt>());
         v.if_let<AfterAlt>([&](AfterAlt& a) { CHECK(a.c[0] == static_cast<char>('a' + round)); });
 
-        v = V::create<NicheAtStart>(NicheAtStart{round % 2 == 0, 2.5 + round});
+        v = V(std::in_place_type<NicheAtStart>, NicheAtStart{round % 2 == 0, 2.5 + round});
         CHECK(v.holds<NicheAtStart>());
         v.if_let<NicheAtStart>([&](NicheAtStart& n) {
             CHECK(n.flag == (round % 2 == 0));
@@ -1628,23 +1656,23 @@ TEST_CASE("Variant<Ts...> mutation cycling is correct with a multi-byte (2-byte)
     using V = niches::Variant<WithNonZero16, SixByteAlt>;
     CHECK(V::is_niche_optimized);
 
-    auto v = V::create<WithNonZero16>(
-        WithNonZero16{niches::NonZero<std::int16_t>::create(1000), {0, 0, 0, 0, 0, 0}});
+    auto v = V(std::in_place_type<WithNonZero16>,
+               WithNonZero16{niches::NonZero<std::int16_t>(1000), {0, 0, 0, 0, 0, 0}});
     for (int round = 0; round < 4; ++round) {
         // SixByteAlt's sentinel is 0x0000 (the donor niche's own spare
         // value wraps to 0) - switching to it right after a donor value
         // with a non-zero upper byte means a truncated sentinel write
         // would leave that stale non-zero upper byte behind, and
         // holds<SixByteAlt>() below would correctly see the wrong tag.
-        v = V::create<SixByteAlt>(
-            SixByteAlt{{static_cast<char>('A' + round), 'B', 'C', 'D', 'E', 'F'}});
+        v = V(std::in_place_type<SixByteAlt>,
+              SixByteAlt{{static_cast<char>('A' + round), 'B', 'C', 'D', 'E', 'F'}});
         CHECK(v.holds<SixByteAlt>());
         v.if_let<SixByteAlt>(
             [&](SixByteAlt& s) { CHECK(s.c[0] == static_cast<char>('A' + round)); });
 
         auto next_nz = static_cast<std::int16_t>(1000 + round * 500);
-        v = V::create<WithNonZero16>(
-            WithNonZero16{niches::NonZero<std::int16_t>::create(next_nz), {0, 0, 0, 0, 0, 0}});
+        v = V(std::in_place_type<WithNonZero16>,
+              WithNonZero16{niches::NonZero<std::int16_t>(next_nz), {0, 0, 0, 0, 0, 0}});
         CHECK(v.holds<WithNonZero16>());
         v.if_let<WithNonZero16>([&](WithNonZero16& w) { CHECK(w.nz.get() == next_nz); });
     }
@@ -1652,7 +1680,7 @@ TEST_CASE("Variant<Ts...> mutation cycling is correct with a multi-byte (2-byte)
     for (std::int16_t val :
          {int16_t{300}, int16_t{1500}, int16_t{4000}, int16_t{7}, int16_t{9000}}) {
         v.if_let<WithNonZero16>(
-            [&](WithNonZero16& w) { w.nz = niches::NonZero<std::int16_t>::create(val); });
+            [&](WithNonZero16& w) { w.nz = niches::NonZero<std::int16_t>(val); });
         CHECK(v.holds<WithNonZero16>());
         v.if_let<WithNonZero16>([&](WithNonZero16& w) { CHECK(w.nz.get() == val); });
     }
@@ -1663,27 +1691,28 @@ TEST_CASE("Variant<Ts...> mutation cycling correctly dispatches across four dist
     using V = niches::Variant<BiggerPayload1, BiggerPayload2, BiggerNoNiche, BiggerWithNiche>;
     CHECK(V::is_niche_optimized);
 
-    auto v = V::create<BiggerWithNiche>(BiggerWithNiche{1, 2, 3, true});
+    auto v = V(std::in_place_type<BiggerWithNiche>, BiggerWithNiche{1, 2, 3, true});
     for (int round = 0; round < 3; ++round) {
-        v = V::create<BiggerPayload1>(BiggerPayload1{round, round + 1, round + 2});
+        v = V(std::in_place_type<BiggerPayload1>, BiggerPayload1{round, round + 1, round + 2});
         CHECK(v.holds<BiggerPayload1>());
         CHECK(v.index() == 0);
         v.if_let<BiggerPayload1>([&](BiggerPayload1& p) { CHECK(p.y == round + 1); });
 
-        v = V::create<BiggerPayload2>(BiggerPayload2{{static_cast<char>('a' + round), 'x', 'y'}});
+        v = V(std::in_place_type<BiggerPayload2>,
+              BiggerPayload2{{static_cast<char>('a' + round), 'x', 'y'}});
         CHECK(v.holds<BiggerPayload2>());
         CHECK(v.index() == 1);
         v.if_let<BiggerPayload2>(
             [&](BiggerPayload2& p) { CHECK(p.c[0] == static_cast<char>('a' + round)); });
 
-        v = V::create<BiggerNoNiche>(BiggerNoNiche{round, 1.5 + round});
+        v = V(std::in_place_type<BiggerNoNiche>, BiggerNoNiche{round, 1.5 + round});
         CHECK(v.holds<BiggerNoNiche>());
         CHECK(v.index() == 2);
         v.if_let<BiggerNoNiche>(
             [&](BiggerNoNiche& n) { CHECK(n.b == doctest::Approx(1.5 + round)); });
 
-        v = V::create<BiggerWithNiche>(
-            BiggerWithNiche{double(round), round + 1.0, round + 2.0, round % 2 == 0});
+        v = V(std::in_place_type<BiggerWithNiche>,
+              BiggerWithNiche{double(round), round + 1.0, round + 2.0, round % 2 == 0});
         CHECK(v.holds<BiggerWithNiche>());
         CHECK(v.index() == 3);
         v.if_let<BiggerWithNiche>([&](BiggerWithNiche& b) { CHECK(b.flag == (round % 2 == 0)); });
@@ -1737,28 +1766,28 @@ TEST_CASE("Variant<Ts...>::match() correctly dispatches every alternative of a g
                        [](G&) { return 6; }, [](H&) { return 7; });
     };
 
-    auto va = V::create<A>(A{1.0, true});
+    auto va = V(std::in_place_type<A>, A{1.0, true});
     CHECK(va.index() == 0);
     CHECK(dispatch(va) == 0);
-    auto vb = V::create<B>(B{"x"});
+    auto vb = V(std::in_place_type<B>, B{"x"});
     CHECK(vb.index() == 1);
     CHECK(dispatch(vb) == 1);
-    auto vc = V::create<C>(C{42});
+    auto vc = V(std::in_place_type<C>, C{42});
     CHECK(vc.index() == 2);
     CHECK(dispatch(vc) == 2);
-    auto vd = V::create<D>(D{1.5f, 7});
+    auto vd = V(std::in_place_type<D>, D{1.5f, 7});
     CHECK(vd.index() == 3);
     CHECK(dispatch(vd) == 3);
-    auto ve = V::create<E>(E{{1, 2, 3}});
+    auto ve = V(std::in_place_type<E>, E{{1, 2, 3}});
     CHECK(ve.index() == 4);
     CHECK(dispatch(ve) == 4);
-    auto vf = V::create<F>(F{{5, 6}});
+    auto vf = V(std::in_place_type<F>, F{{5, 6}});
     CHECK(vf.index() == 5);
     CHECK(dispatch(vf) == 5);
-    auto vg = V::create<G>(G{9, 10});
+    auto vg = V(std::in_place_type<G>, G{9, 10});
     CHECK(vg.index() == 6);
     CHECK(dispatch(vg) == 6);
-    auto vh = V::create<H>(H{{true, false, true, false}});
+    auto vh = V(std::in_place_type<H>, H{{true, false, true, false}});
     CHECK(vh.index() == 7);
     CHECK(dispatch(vh) == 7);
 }
@@ -1800,43 +1829,43 @@ TEST_CASE("Variant<Ts...>::match()/index() correctly dispatch across multiple "
         Marker<64>, Marker<65>, Marker<66>, Marker<67>, Marker<68>>;
     CHECK(V::is_niche_optimized);
 
-    auto v0 = V::create<RealBool>(RealBool{true});
+    auto v0 = V(std::in_place_type<RealBool>, RealBool{true});
     CHECK(v0.index() == 0);
     CHECK(v0.holds<RealBool>());
     v0.if_let<RealBool>([](RealBool& b) { CHECK(b.v); });
 
-    auto vm0 = V::create<Marker<0>>(Marker<0>{});
+    auto vm0 = V(std::in_place_type<Marker<0>>, Marker<0>{});
     CHECK(vm0.index() == 1);
     CHECK(vm0.holds<Marker<0>>());
-    auto vm1 = V::create<Marker<1>>(Marker<1>{});
+    auto vm1 = V(std::in_place_type<Marker<1>>, Marker<1>{});
     CHECK(vm1.index() == 2);
     CHECK(vm1.holds<Marker<1>>());
-    auto vm30 = V::create<Marker<30>>(Marker<30>{});
+    auto vm30 = V(std::in_place_type<Marker<30>>, Marker<30>{});
     CHECK(vm30.index() == 31);
     CHECK(vm30.holds<Marker<30>>());
-    auto vm31 = V::create<Marker<31>>(Marker<31>{});
+    auto vm31 = V(std::in_place_type<Marker<31>>, Marker<31>{});
     CHECK(vm31.index() == 32);
     CHECK(vm31.holds<Marker<31>>());
-    auto vm32 = V::create<Marker<32>>(Marker<32>{});
+    auto vm32 = V(std::in_place_type<Marker<32>>, Marker<32>{});
     CHECK(vm32.index() == 33);
     CHECK(vm32.holds<Marker<32>>());
-    auto vm33 = V::create<Marker<33>>(Marker<33>{});
+    auto vm33 = V(std::in_place_type<Marker<33>>, Marker<33>{});
     CHECK(vm33.index() == 34);
     CHECK(vm33.holds<Marker<33>>());
-    auto vm62 = V::create<Marker<62>>(Marker<62>{});
+    auto vm62 = V(std::in_place_type<Marker<62>>, Marker<62>{});
     CHECK(vm62.index() == 63);
     CHECK(vm62.holds<Marker<62>>());
-    auto vm63 = V::create<Marker<63>>(Marker<63>{});
+    auto vm63 = V(std::in_place_type<Marker<63>>, Marker<63>{});
     CHECK(vm63.index() == 64);
     CHECK(vm63.holds<Marker<63>>());
-    auto vm64 = V::create<Marker<64>>(Marker<64>{});
+    auto vm64 = V(std::in_place_type<Marker<64>>, Marker<64>{});
     CHECK(vm64.index() == 65);
     CHECK(vm64.holds<Marker<64>>());
-    auto vm68 = V::create<Marker<68>>(Marker<68>{});
+    auto vm68 = V(std::in_place_type<Marker<68>>, Marker<68>{});
     CHECK(vm68.index() == 69);
     CHECK(vm68.holds<Marker<68>>());
 
-    auto vlast = V::create<Marker<68>>(Marker<68>{});
+    auto vlast = V(std::in_place_type<Marker<68>>, Marker<68>{});
     int last = vlast.match(
         [](RealBool&) { return -1; }, [](Marker<0>&) { return 0; }, [](Marker<1>&) { return 1; },
         [](Marker<2>&) { return 2; }, [](Marker<3>&) { return 3; }, [](Marker<4>&) { return 4; },
@@ -1877,22 +1906,22 @@ TEST_CASE("Variant<Ts...>::match()/index() correctly dispatch across multiple "
     // both the move constructor and move-assignment operator (which
     // route through move_construct_at) across chunk-spanning source
     // indices, not just construction/index() as above.
-    auto moved_from_chunk0 = V::create<Marker<5>>(Marker<5>{});
+    auto moved_from_chunk0 = V(std::in_place_type<Marker<5>>, Marker<5>{});
     auto moved0 = std::move(moved_from_chunk0);
     CHECK(moved0.index() == 6);
     CHECK(moved0.holds<Marker<5>>());
 
-    auto moved_from_chunk1 = V::create<Marker<40>>(Marker<40>{});
+    auto moved_from_chunk1 = V(std::in_place_type<Marker<40>>, Marker<40>{});
     auto moved1 = std::move(moved_from_chunk1);
     CHECK(moved1.index() == 41);
     CHECK(moved1.holds<Marker<40>>());
 
-    auto moved_from_chunk2 = V::create<Marker<66>>(Marker<66>{});
+    auto moved_from_chunk2 = V(std::in_place_type<Marker<66>>, Marker<66>{});
     auto moved2 = std::move(moved_from_chunk2);
     CHECK(moved2.index() == 67);
     CHECK(moved2.holds<Marker<66>>());
 
-    auto assigned = V::create<RealBool>(RealBool{false});
+    auto assigned = V(std::in_place_type<RealBool>, RealBool{false});
     assigned = std::move(moved2);
     CHECK(assigned.index() == 67);
     CHECK(assigned.holds<Marker<66>>());
@@ -1942,7 +1971,8 @@ TEST_CASE("Variant<Ts...>::Layout::needs_valueless reflects whether any alternat
 // double-free once the storage happened to hold stale, previously-freed
 // bytes. Surviving to the CHECK() calls below (rather than crashing or
 // silently corrupting the heap) is the regression guard.
-TEST_CASE("Variant<Ts...>::create<T> stays exception-safe when T's constructor throws") {
+TEST_CASE("Variant<Ts...>'s std::in_place_type_t<T> constructor stays exception-safe when "
+          "T's constructor throws") {
     struct Thrower {
         int* ptr = nullptr;
         explicit Thrower(bool should_throw) {
@@ -1965,12 +1995,12 @@ TEST_CASE("Variant<Ts...>::create<T> stays exception-safe when T's constructor t
     // through the safe (temporary-then-move) construction path once
     // without incident before testing the failure case.
     {
-        auto v = V::create<Thrower>(false);
+        auto v = V(std::in_place_type<Thrower>, false);
         CHECK(v.holds<Thrower>());
         CHECK(!v.valueless_by_exception());
     }
 
-    CHECK_THROWS_AS(V::create<Thrower>(true), std::runtime_error);
+    CHECK_THROWS_AS(V(std::in_place_type<Thrower>, true), std::runtime_error);
 }
 
 namespace throw_on_move {
@@ -2007,8 +2037,8 @@ TEST_CASE("Variant<Ts...> move-assignment becomes valueless_by_exception() if th
 
     // Both constructed with next_move_throws still false (the default),
     // so neither construction itself is what's under test here.
-    auto source = V::create<ThrowOnMove>(ThrowOnMove(7));
-    auto target = V::create<ThrowOnMove>(ThrowOnMove(1));
+    auto source = V(std::in_place_type<ThrowOnMove>, ThrowOnMove(7));
+    auto target = V(std::in_place_type<ThrowOnMove>, ThrowOnMove(1));
 
     ThrowOnMove::next_move_throws = true;
     CHECK_THROWS_AS(target = std::move(source), std::runtime_error);
@@ -2018,14 +2048,14 @@ TEST_CASE("Variant<Ts...> move-assignment becomes valueless_by_exception() if th
     // Moving *from* an already-valueless source never attempts any
     // construction at all, so it can never throw regardless of
     // next_move_throws still being set.
-    auto another = V::create<bool>(false);
+    auto another = V(std::in_place_type<bool>, false);
     another = std::move(target);
     CHECK(another.valueless_by_exception());
     ThrowOnMove::next_move_throws = false;
 
     // The Variant remains perfectly usable afterward - assigning a
     // fresh value clears the valueless state.
-    another = V::create<bool>(true);
+    another = V(std::in_place_type<bool>, true);
     CHECK(!another.valueless_by_exception());
     CHECK(another.holds<bool>());
 }
@@ -2033,12 +2063,12 @@ TEST_CASE("Variant<Ts...> move-assignment becomes valueless_by_exception() if th
 TEST_CASE("Variant<Ts...> self-move-assignment (v = std::move(v)) is a safe no-op") {
     using V = niches::Variant<int, bool>;
 
-    auto v = V::create<int>(42);
+    auto v = V(std::in_place_type<int>, 42);
     v = std::move(v);
     CHECK(v.holds<int>());
     v.if_let<int>([](int& i) { CHECK(i == 42); });
 
-    auto v2 = V::create<bool>(true);
+    auto v2 = V(std::in_place_type<bool>, true);
     v2 = std::move(v2);
     CHECK(v2.holds<bool>());
     v2.if_let<bool>([](bool& b) { CHECK(b); });
@@ -2054,14 +2084,14 @@ TEST_CASE("Variant<Ts...> supports copy construction/assignment when every alter
     static_assert(std::is_copy_constructible_v<V>);
     static_assert(std::is_copy_assignable_v<V>);
 
-    auto v1 = V::create<Point>(Point{1.0, 2.0, true});
+    auto v1 = V(std::in_place_type<Point>, Point{1.0, 2.0, true});
     auto v2 = v1;
     CHECK(v2.holds<Point>());
     v2.if_let<Point>([](Point& p) { CHECK(p.x == 1.0); });
     v1.if_let<Point>([](Point& p) { p.x = 99.0; });
     v2.if_let<Point>([](Point& p) { CHECK(p.x == 1.0); }); // copy unaffected by mutating v1
 
-    auto v3 = V::create<int>(5);
+    auto v3 = V(std::in_place_type<int>, 5);
     v3 = v1;
     CHECK(v3.holds<Point>());
     v3.if_let<Point>([](Point& p) { CHECK(p.x == 99.0); });
@@ -2087,7 +2117,7 @@ TEST_CASE("Variant<Ts...> copying a reference alternative copies the pointer - b
           "refer to the same referent") {
     using V = niches::Variant<int&, double>;
     int x = 10;
-    auto v1 = V::create<int&>(x);
+    auto v1 = V(std::in_place_type<int&>, x);
     auto v2 = v1;
     v2.if_let<int&>([&](int& r) {
         CHECK(&r == &x);
@@ -2105,27 +2135,27 @@ TEST_CASE("Variant<Ts...>::swap() uses the same-alternative fast path (via the p
     };
     using V = niches::Variant<Point, int>;
 
-    auto a = V::create<Point>(Point{1.0, 2.0, true});
-    auto b = V::create<Point>(Point{3.0, 4.0, false});
+    auto a = V(std::in_place_type<Point>, Point{1.0, 2.0, true});
+    auto b = V(std::in_place_type<Point>, Point{3.0, 4.0, false});
     a.swap(b);
     a.if_let<Point>([](Point& p) { CHECK(p.x == 3.0); });
     b.if_let<Point>([](Point& p) { CHECK(p.x == 1.0); });
 
-    auto c = V::create<Point>(Point{5.0, 6.0, true});
-    auto d = V::create<int>(42);
+    auto c = V(std::in_place_type<Point>, Point{5.0, 6.0, true});
+    auto d = V(std::in_place_type<int>, 42);
     c.swap(d);
     CHECK(c.holds<int>());
     CHECK(d.holds<Point>());
     c.if_let<int>([](int& i) { CHECK(i == 42); });
     d.if_let<Point>([](Point& p) { CHECK(p.x == 5.0); });
 
-    auto e = V::create<int>(7);
+    auto e = V(std::in_place_type<int>, 7);
     e.swap(e);
     CHECK(e.holds<int>());
     e.if_let<int>([](int& i) { CHECK(i == 7); });
 
-    auto f = V::create<int>(1);
-    auto g = V::create<int>(2);
+    auto f = V(std::in_place_type<int>, 1);
+    auto g = V(std::in_place_type<int>, 2);
     using niches::swap;
     swap(f, g);
     f.if_let<int>([](int& i) { CHECK(i == 2); });
@@ -2141,10 +2171,10 @@ TEST_CASE("Variant<Ts...>::operator==/!= compare by index first, then value - di
     };
     using V = niches::Variant<Point, int>;
 
-    auto a = V::create<int>(10);
-    auto b = V::create<int>(10);
-    auto c = V::create<int>(11);
-    auto d = V::create<Point>(Point{1, 2, true});
+    auto a = V(std::in_place_type<int>, 10);
+    auto b = V(std::in_place_type<int>, 10);
+    auto c = V(std::in_place_type<int>, 11);
+    auto d = V(std::in_place_type<Point>, Point{1, 2, true});
     CHECK(a == b);
     CHECK(a != c);
     CHECK(a != d);
@@ -2162,9 +2192,9 @@ TEST_CASE("Variant<Ts...>::operator<=> orders by index first, then value within 
     };
     using V = niches::Variant<Point, int>;
 
-    auto a = V::create<int>(10);
-    auto b = V::create<int>(11);
-    auto c = V::create<Point>(Point{0, 0, false});
+    auto a = V(std::in_place_type<int>, 10);
+    auto b = V(std::in_place_type<int>, 11);
+    auto c = V(std::in_place_type<Point>, Point{0, 0, false});
     CHECK((a <=> b) < 0);
     CHECK((b <=> a) > 0);
     CHECK((a <=> a) == 0);
@@ -2180,8 +2210,8 @@ TEST_CASE("Variant<Ts...> valueless_by_exception() interacts correctly with comp
     static_assert(V::Layout::needs_valueless);
 
     auto make_valueless = [](int tag) {
-        auto source = V::create<ThrowOnMove>(ThrowOnMove(tag));
-        auto v = V::create<bool>(true);
+        auto source = V(std::in_place_type<ThrowOnMove>, ThrowOnMove(tag));
+        auto v = V(std::in_place_type<bool>, true);
         ThrowOnMove::next_move_throws = true;
         try {
             v = std::move(source);
@@ -2196,7 +2226,7 @@ TEST_CASE("Variant<Ts...> valueless_by_exception() interacts correctly with comp
     CHECK(q.valueless_by_exception());
     CHECK(p == q); // both valueless - equal regardless of what made them so
 
-    auto live = V::create<bool>(false);
+    auto live = V(std::in_place_type<bool>, false);
     p.swap(live);
     CHECK(!p.valueless_by_exception());
     CHECK(live.valueless_by_exception());
@@ -2207,12 +2237,12 @@ TEST_CASE("Variant<Ts...> is usable as a std::unordered_set key via the std::has
           "specialization, hashing consistently with operator==") {
     using V = niches::Variant<int, bool>;
     std::unordered_set<V> s;
-    s.insert(V::create<int>(1));
-    s.insert(V::create<int>(2));
-    s.insert(V::create<int>(1)); // duplicate - must not grow the set
+    s.insert(V(std::in_place_type<int>, 1));
+    s.insert(V(std::in_place_type<int>, 2));
+    s.insert(V(std::in_place_type<int>, 1)); // duplicate - must not grow the set
     CHECK(s.size() == 2);
-    s.insert(V::create<bool>(true));
+    s.insert(V(std::in_place_type<bool>, true));
     CHECK(s.size() == 3);
-    CHECK(s.count(V::create<int>(1)) == 1);
-    CHECK(s.count(V::create<int>(3)) == 0);
+    CHECK(s.count(V(std::in_place_type<int>, 1)) == 1);
+    CHECK(s.count(V(std::in_place_type<int>, 3)) == 0);
 }

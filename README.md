@@ -11,7 +11,7 @@ types via C++26 reflection.
 ```cpp
 struct Point { double x, y; bool valid; };
 
-niches::Variant<Point, int> v = niches::Variant<Point, int>::create<Point>(1.0, 2.0, true);
+niches::Variant<Point, int> v = niches::Variant<Point, int>(std::in_place_type<Point>, 1.0, 2.0, true);
 
 static_assert(sizeof(v) == sizeof(Point)); // no discriminant - Point's own
                                             // 'valid' bool donates a spare
@@ -53,8 +53,8 @@ See `examples/` for runnable tours of each (`niche_basics.cpp`,
 ```cpp
 #include "niches/niches.hpp"
 
-auto some = niches::Option<bool>::create(true);
-auto none = niches::Option<bool>::empty();
+auto some = niches::Option<bool>(std::in_place, true);
+auto none = niches::Option<bool>();
 
 static_assert(sizeof(some) == sizeof(bool)); // no extra byte for "has a value"
 
@@ -76,7 +76,7 @@ static_assert(sizeof(niches::Option<Handle>) == sizeof(Handle));
 
 ```cpp
 using V = niches::Variant<Point, int>;
-auto v = V::create<Point>(1.0, 2.0, true);
+auto v = V(std::in_place_type<Point>, 1.0, 2.0, true);
 
 const char* description = v.match(
     [](Point& p) { return p.valid ? "a valid Point" : "an invalid Point"; },

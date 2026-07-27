@@ -29,12 +29,9 @@ namespace niches {
         std::uint64_t valid_start;
         std::uint64_t valid_end;
 
-        static constexpr fn create(std::size_t offset, std::size_t width, std::uint64_t valid_start,
-                                   std::uint64_t valid_end) -> Range {
-            return {.offset = offset,
-                    .width = width,
-                    .valid_start = valid_start,
-                    .valid_end = valid_end};
+        constexpr Range(std::size_t offset, std::size_t width, std::uint64_t valid_start,
+                        std::uint64_t valid_end) noexcept
+            : offset(offset), width(width), valid_start(valid_start), valid_end(valid_end) {
         }
     };
 
@@ -73,16 +70,15 @@ namespace niches {
 
     template <> struct Niche<bool> {
         static constexpr let has_niche = true;
-        static constexpr let range = Range::create(0, sizeof(bool), 0, 1);
+        static constexpr let range = Range(0, sizeof(bool), 0, 1);
     };
 
     template <typename T> class NonZero {
         static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
 
         public:
-        static fn create(T value) noexcept -> NonZero {
+        explicit NonZero(T value) noexcept : value(value) {
             assert(value != 0);
-            return NonZero(value);
         }
 
         fn get() const noexcept -> T {
@@ -90,21 +86,17 @@ namespace niches {
         }
 
         private:
-        explicit NonZero(T value) noexcept : value(value) {
-        }
-
         T value;
     };
 
     template <typename T> struct Niche<NonZero<T>> {
         static constexpr let has_niche = true;
-        static constexpr let range = Range::create(0, sizeof(T), 1, all_ones_mask(sizeof(T)));
+        static constexpr let range = Range(0, sizeof(T), 1, all_ones_mask(sizeof(T)));
     };
 
     template <typename T> class NonNull {
         public:
-        static fn create(T* ptr) noexcept -> NonNull {
-            return NonNull(ptr);
+        explicit NonNull(T* ptr) noexcept : ptr(ptr) {
         }
 
         fn get() const noexcept -> T* {
@@ -112,9 +104,6 @@ namespace niches {
         }
 
         private:
-        explicit NonNull(T* ptr) noexcept : ptr(ptr) {
-        }
-
         T* ptr;
     };
 
@@ -124,7 +113,7 @@ namespace niches {
         // {0, 0} would mean "only the null pattern is a legal pointer",
         // exactly backwards. Same shape as NonZero<T> - exclude only the
         // all-zero pattern - so valid = [1, all_ones_mask(width)].
-        static constexpr let range = Range::create(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
+        static constexpr let range = Range(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
     };
 
     // Real leaf niches are never zero bytes wide (bool/NonZero/NonNull are
@@ -132,7 +121,7 @@ namespace niches {
     // "nothing found" - used below both as find_niche's starting value and
     // as how Niche<T> derives has_niche from it without a second walk.
     template <typename T> constexpr fn find_niche() -> Range {
-        let result = Range::create(0, 0, 0, 0);
+        let result = Range(0, 0, 0, 0);
         let found = false;
         // unchecked, not current(): the derive mechanism applies uniformly
         // to any class type with no opt-in, so it must be able to see
@@ -160,8 +149,8 @@ namespace niches {
                 if constexpr (Niche<BaseType>::has_niche) {
                     if (!found) {
                         constexpr auto inner = Niche<BaseType>::range;
-                        result = Range::create(std::meta::offset_of(base).bytes + inner.offset,
-                                               inner.width, inner.valid_start, inner.valid_end);
+                        result = Range(std::meta::offset_of(base).bytes + inner.offset, inner.width,
+                                       inner.valid_start, inner.valid_end);
                         found = true;
                     }
                 }
@@ -174,8 +163,8 @@ namespace niches {
             if constexpr (Niche<MemberType>::has_niche) {
                 if (!found) {
                     constexpr auto inner = Niche<MemberType>::range;
-                    result = Range::create(std::meta::offset_of(member).bytes + inner.offset,
-                                           inner.width, inner.valid_start, inner.valid_end);
+                    result = Range(std::meta::offset_of(member).bytes + inner.offset, inner.width,
+                                   inner.valid_start, inner.valid_end);
                     found = true;
                 }
             }
@@ -207,7 +196,7 @@ namespace niches {
             if constexpr (Niche<T>::has_niche) {
                 return Niche<T>::range;
             } else {
-                return Range::create(0, 0, 0, 0);
+                return Range(0, 0, 0, 0);
             }
         }();
     };
@@ -218,7 +207,7 @@ namespace niches {
             if constexpr (Niche<T>::has_niche) {
                 return Niche<T>::range;
             } else {
-                return Range::create(0, 0, 0, 0);
+                return Range(0, 0, 0, 0);
             }
         }();
     };
@@ -229,7 +218,7 @@ namespace niches {
             if constexpr (Niche<T>::has_niche) {
                 return Niche<T>::range;
             } else {
-                return Range::create(0, 0, 0, 0);
+                return Range(0, 0, 0, 0);
             }
         }();
     };
@@ -247,7 +236,7 @@ namespace niches {
             if constexpr (Niche<T>::has_niche) {
                 return Niche<T>::range;
             } else {
-                return Range::create(0, 0, 0, 0);
+                return Range(0, 0, 0, 0);
             }
         }();
     };
@@ -266,7 +255,7 @@ namespace niches {
             if constexpr (Niche<T>::has_niche) {
                 return Niche<T>::range;
             } else {
-                return Range::create(0, 0, 0, 0);
+                return Range(0, 0, 0, 0);
             }
         }();
     };
@@ -278,8 +267,7 @@ namespace niches {
     // reflection into its private internals).
     template <typename T> struct Niche<std::reference_wrapper<T>> {
         static constexpr let has_niche = true;
-        static constexpr let range =
-            Range::create(0, sizeof(void*), 1, all_ones_mask(sizeof(void*)));
+        static constexpr let range = Range(0, sizeof(void*), 1, all_ones_mask(sizeof(void*)));
     };
 
     // A reference can never be null/unbound in a well-formed program -
@@ -305,12 +293,12 @@ namespace niches {
     // existing at all.
     template <typename T> struct Niche<T&> {
         static constexpr let has_niche = true;
-        static constexpr let range = Range::create(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
+        static constexpr let range = Range(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
     };
 
     template <typename T> struct Niche<T&&> {
         static constexpr let has_niche = true;
-        static constexpr let range = Range::create(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
+        static constexpr let range = Range(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
     };
 
     // Total bit patterns representable in `width` bytes, mod 2^64: for

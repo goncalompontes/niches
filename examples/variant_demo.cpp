@@ -38,7 +38,7 @@ int main() {
                 sizeof(PointOrInt), (int)PointOrInt::is_niche_optimized);
     std::printf("  sizeof(a hand-rolled tagged union) = %zu\n", sizeof(NaiveTaggedUnion));
 
-    auto v = PointOrInt::create<Point>(Point{1.0, 2.0, true});
+    auto v = PointOrInt(std::in_place_type<Point>, Point{1.0, 2.0, true});
     std::printf("  holds<Point>() = %d\n", v.holds<Point>());
     v.if_let<Point>(
         [](Point& p) { std::printf("  Point{%.1f, %.1f, %d}\n", p.x, p.y, (int)p.valid); });
@@ -58,13 +58,13 @@ int main() {
     section("Variant<Ts...> can hold a genuine reference alternative");
     int counter = 10;
     using RefOrDouble = niches::Variant<int&, double>;
-    auto rv = RefOrDouble::create<int&>(counter);
+    auto rv = RefOrDouble(std::in_place_type<int&>, counter);
     rv.if_let<int&>([](int& r) { r = 41; });
     std::printf("  counter = %d (mutated through the Variant's own reference)\n", counter);
 
     section("emplace construction: build a payload in place, with any constructor arguments");
     using PointOrTag = niches::Variant<Point, bool>;
-    auto emplaced = PointOrTag::create<Point>(3.0, 4.0, false);
+    auto emplaced = PointOrTag(std::in_place_type<Point>, 3.0, 4.0, false);
     std::move(emplaced).if_let<Point>(
         [](Point&& p) { std::printf("  emplaced Point.x = %.1f\n", p.x); });
 

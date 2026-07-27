@@ -34,13 +34,13 @@ int main() {
     }
 
     section("NonZero<T>/NonNull<T>: hand-written wrappers with an explicit niche");
-    auto n = niches::NonZero<int>::create(42);
-    std::printf("  NonZero<int>::create(42).get() = %d\n", n.get());
+    auto n = niches::NonZero<int>(42);
+    std::printf("  NonZero<int>(42).get() = %d\n", n.get());
     report("NonZero<int>", niches::Niche<niches::NonZero<int>>::has_niche);
 
     int value = 7;
-    auto np = niches::NonNull<int>::create(&value);
-    std::printf("  NonNull<int>::create(&value).get() = %p\n", (void*)np.get());
+    auto np = niches::NonNull<int>(&value);
+    std::printf("  NonNull<int>(&value).get() = %p\n", (void*)np.get());
     report("NonNull<int>", niches::Niche<niches::NonNull<int>>::has_niche);
 
     section("struct-derive: a niche-bearing member gives the whole struct a niche, "

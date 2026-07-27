@@ -57,8 +57,9 @@ namespace niches {
     // Whether every type in Ts... is distinct from every other. Rejecting
     // duplicates outright (rather than adding index-based accessors the
     // way std::variant does to disambiguate them) is the right call here:
-    // this library's public API is entirely type-based (create<T>/
-    // holds<T>/get<T>()), so a duplicate type would permanently strand
+    // this library's public API is entirely type-based (the
+    // std::in_place_type_t<T> constructor/holds<T>/get<T>()), so a
+    // duplicate type would permanently strand
     // its second occurrence's index, unreachable through any public
     // accessor.
     template <typename... Ts> struct AllDistinct;
@@ -358,32 +359,35 @@ namespace niches {
         static constexpr let is_niche_optimized = Layout::niche_optimizable;
 
         // Constructs T in place from Args..., forwarded directly into its
-        // final storage - a strict superset of the old single-value-by-
-        // copy shape: it still works for a plain value (Args... = {T}, or
-        // a convertible single argument), but also supports genuine
-        // in-place/multi-argument construction, with no intermediate
-        // temporary. T(std::forward<Args>(args)...) is parenthesized
-        // direct-initialization, which works uniformly for both
-        // constructor-having types and plain aggregates only because of
-        // C++20's parenthesized-aggregate-initialization - don't "fix"
+        // final storage - mirrors std::variant<Ts...>(std::in_place_type<T>,
+        // args...), the standard tag-constructor convention for explicit,
+        // possibly-multi-argument in-place construction (this replaced an
+        // earlier static create<T>(Args...) factory; a real constructor is
+        // the conventional shape, and it's a strict simplification here too
+        // - see the noexcept comment below). Still works for a plain value
+        // (Args... = {T}, or a convertible single argument), but also
+        // supports genuine in-place/multi-argument construction, with no
+        // intermediate temporary. T(std::forward<Args>(args)...) is
+        // parenthesized direct-initialization, which works uniformly for
+        // both constructor-having types and plain aggregates only because
+        // of C++20's parenthesized-aggregate-initialization - don't "fix"
         // this to brace-init, that silently changes narrowing and
         // evaluation-order behavior.
         //
-        // noexcept covers both constructing T AND the implicit move of
-        // the whole Variant out of this function via `return v;` - NRVO
-        // is never guaranteed by the standard, so if the compiler doesn't
-        // elide it, Variant's own move constructor genuinely runs and
-        // could throw if some OTHER Ts... has a throwing move, even when
-        // T itself constructs without throwing.
+        // noexcept only needs to cover constructing T itself: unlike the
+        // old create<T> static factory (which returned Variant by value,
+        // so a non-elided NRVO could genuinely invoke Variant's own move
+        // constructor - throwable if some OTHER Ts... had a throwing move,
+        // even when T itself constructed without throwing), a real
+        // constructor builds directly into its own storage_ with no
+        // intermediate move-out step at all.
         template <typename T, typename... Args>
             requires(!std::is_reference_v<T>)
-        static fn create(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...> &&
-                                                  (std::is_nothrow_move_constructible_v<Ts> && ...))
-            -> Variant {
+        explicit Variant(std::in_place_type_t<T>,
+                         Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
+            : Variant() {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            Variant v;
-            v.template construct<T>(std::forward<Args>(args)...);
-            return v;
+            self->template construct<T>(std::forward<Args>(args)...);
         }
 
         // A reference-typed alternative can't be constructed the same
@@ -392,21 +396,33 @@ namespace niches {
         // construct() below). Takes T literally rather than a separately-
         // deduced forwarding reference: with a forwarding reference, the
         // deduced argument type is independent of the explicitly-given T,
-        // so e.g. create<int&&>(some_named_lvalue) would silently deduce
-        // around the mismatch and compile when it should be rejected.
-        // Typing the parameter as the literal T closes that for free via
-        // ordinary reference-binding rules - confirmed empirically during
-        // development that both directions of mismatch (lvalue where T
-        // requires &&, rvalue where T requires &) are correctly rejected
-        // this way.
+        // so e.g. Variant(std::in_place_type<int&&>, some_named_lvalue)
+        // would silently deduce around the mismatch and compile when it
+        // should be rejected. Typing the parameter as the literal T closes
+        // that for free via ordinary reference-binding rules - confirmed
+        // empirically during development that both directions of mismatch
+        // (lvalue where T requires &&, rvalue where T requires &) are
+        // correctly rejected this way. Unconditionally noexcept: binding a
+        // reference can't throw, and (same reasoning as the overload
+        // above) there's no move-out step left to worry about either.
+        //
+        // The second parameter is std::type_identity_t<T>, not a bare T:
+        // with T appearing in both the tag (std::in_place_type_t<T>) and
+        // a second, independently-deduced parameter, deduction runs
+        // against BOTH occurrences and requires them to agree - and for
+        // T = int&, an lvalue argument x deduces T=int& from the tag but
+        // T=int from a bare "T referent" parameter (deduction through a
+        // non-reference parameter form strips the reference), a genuine
+        // conflict rejected outright rather than silently picked one way
+        // or the other - confirmed empirically. type_identity_t<T> makes
+        // this parameter a non-deduced context, so T is established solely
+        // by the explicit tag argument, then substituted here unchanged.
         template <typename T>
             requires std::is_reference_v<T>
-        static fn create(T referent) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
-            -> Variant {
+        explicit Variant(std::in_place_type_t<T>, std::type_identity_t<T> referent) noexcept
+            : Variant() {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            Variant v;
-            v.template construct<T>(std::forward<T>(referent));
-            return v;
+            self->template construct<T>(std::forward<T>(referent));
         }
 
         // Only offered at all when every alternative is copy-
@@ -447,7 +463,7 @@ namespace niches {
         // throw) would leave storage_'s indeterminate bytes to be
         // misread as some alternative's tag once this half-constructed
         // Variant's destructor runs during unwinding, the exact same
-        // hazard create<T> guards against.
+        // hazard the std::in_place_type_t<T> constructor guards against.
         Variant(Variant&& other) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
             : Variant() {
             self->move_construct_from(other);
@@ -531,7 +547,8 @@ namespace niches {
         }
 
         // Replaces the active alternative in place, possibly switching to
-        // a different T entirely - unlike `*self = create<T>(args...)`,
+        // a different T entirely - unlike
+        // `*self = Variant(std::in_place_type<T>, args...)`,
         // this never builds a whole extra Variant just to move-assign it
         // in: construct<T> below writes directly into self->storage_, so
         // the only bytes touched are the old payload's (destroy) and the
@@ -561,8 +578,9 @@ namespace niches {
             return self->template payload_ref<index_of_v<T, Ts...>>();
         }
 
-        // Reference-alternative counterpart, same reasoning as create<T>'s
-        // own reference overload: rebinds to a new referent rather than
+        // Reference-alternative counterpart, same reasoning as the
+        // std::in_place_type_t<T> constructor's own reference overload:
+        // rebinds to a new referent rather than
         // constructing anything, so there's no throw window to guard
         // here regardless of needs_valueless.
         template <typename T>
@@ -796,7 +814,8 @@ namespace niches {
 
         private:
         // Establishes a safe, recognizable baseline before any payload
-        // exists at all - matters specifically for create<T>: a freshly
+        // exists at all - matters specifically for the
+        // std::in_place_type_t<T> constructor: a freshly
         // default-constructed Variant here has no live alternative yet,
         // and storage_ is otherwise indeterminate (a plain unsigned
         // char[] member, never initialized by this constructor). Without
@@ -1706,14 +1725,14 @@ namespace niches {
                     constexpr let new_valid_end = consumed == 0
                                                       ? donor_niche.valid_end
                                                       : nth_spare_value(donor_niche, consumed - 1);
-                    return Range::create(donor_niche.offset, donor_niche.width,
-                                         donor_niche.valid_start, new_valid_end);
+                    return Range(donor_niche.offset, donor_niche.width, donor_niche.valid_start,
+                                 new_valid_end);
                 } else {
-                    return Range::create(0, 0, 0, 0);
+                    return Range(0, 0, 0, 0);
                 }
             } else {
-                return Range::create(V::discriminant_offset(), sizeof(typename V::Discriminant), 0,
-                                     sizeof...(Ts) - 1 + Layout::extra_states);
+                return Range(V::discriminant_offset(), sizeof(typename V::Discriminant), 0,
+                             sizeof...(Ts) - 1 + Layout::extra_states);
             }
         }();
         static constexpr let has_niche = available(range) > 0;

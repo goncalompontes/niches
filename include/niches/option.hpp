@@ -4,6 +4,7 @@
 
 #ifndef NICHES_OPTION_H
 #define NICHES_OPTION_H
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -38,8 +39,9 @@ namespace niches {
     // multi-argument construction or is itself a reference (inner is then
     // a reference member, direct-initialized in place). Confirmed
     // empirically this does NOT need the requires(is_reference_v<T>)
-    // overload split Variant::create<T>/construct<T> need: those take the
-    // argument's *address*, which works regardless of value category and
+    // overload split Variant's own std::in_place_type_t<T> constructor
+    // and construct<T> need: those take the argument's *address*, which
+    // works regardless of value category and
     // so bypasses reference-binding rules entirely, whereas this is a
     // real reference-member initialization, already checked by the
     // compiler - a value-category mismatch (e.g. Some<int&&> called with
@@ -106,36 +108,55 @@ namespace niches {
         public:
         static constexpr let is_niche_optimized = Inner::is_niche_optimized;
 
-        // noexcept mirrors Inner::create's own already-honest promise
-        // (via the noexcept-operator, not re-derived by hand) plus
-        // Option's own potential move-out on return - NRVO is never
-        // guaranteed, so Option's move constructor genuinely runs
-        // whenever the compiler doesn't elide it.
+        // Empty state - mirrors std::optional<T>'s own default
+        // constructor. Default-constructible regardless of whether T
+        // itself is: this only ever constructs Inner's None alternative,
+        // never a T.
+        Option() noexcept(std::is_nothrow_constructible_v<Inner, std::in_place_type_t<None>>)
+            : inner(std::in_place_type<None>) {
+        }
+
+        // Mirrors std::optional<T>(std::nullopt) - an explicit spelling
+        // of the same empty state, so `Option<T> o = std::nullopt;` and
+        // `o = std::nullopt;` both read the way they would for
+        // std::optional.
+        Option(std::nullopt_t) noexcept(std::is_nothrow_default_constructible_v<Option>)
+            : Option() {
+        }
+
+        // In-place Some construction - mirrors std::optional<T>(std::
+        // in_place, args...), replacing the old static
+        // create(Args...) factory with the standard tag-constructor
+        // convention. noexcept mirrors Inner's own already-honest
+        // promise (via the noexcept-operator, not re-derived by hand) -
+        // unlike the old create(), there's no "Option's own potential
+        // move-out on return" term to add either: a constructor builds
+        // directly into its own `inner` member, no return-by-value step.
         template <typename... Args>
             requires(!std::is_reference_v<T>)
-        static fn create(Args&&... args) noexcept(
-            noexcept(Inner::template create<Some<T>>(std::forward<Args>(args)...)) &&
-            std::is_nothrow_move_constructible_v<Inner>) -> Option {
-            return Option(Inner::template create<Some<T>>(std::forward<Args>(args)...));
+        explicit Option(std::in_place_t,
+                        Args&&... args) noexcept(noexcept(Inner(std::in_place_type<Some<T>>,
+                                                                std::forward<Args>(args)...)))
+            : inner(std::in_place_type<Some<T>>, std::forward<Args>(args)...) {
         }
 
-        // std::forward<T>(referent), not bare referent: a named T&&
-        // parameter is itself an lvalue expression, and Some<T>'s
-        // constructor does a genuine reference-member binding (unlike
-        // Variant::construct<T>'s address-of, which never cared about
-        // value category) - forwarding restores the rvalue-ness T=U&&
-        // needs, confirmed by this failing to compile without it.
-        static fn create(T referent) noexcept(
-            noexcept(Inner::template create<Some<T>>(std::forward<T>(referent))) &&
-            std::is_nothrow_move_constructible_v<Inner>) -> Option
+        // Reference-T counterpart. std::forward<T>(referent), not bare
+        // referent: a named T&& parameter is itself an lvalue
+        // expression, and Some<T>'s constructor does a genuine
+        // reference-member binding (unlike Variant::construct<T>'s
+        // address-of, which never cared about value category) -
+        // forwarding restores the rvalue-ness T=U&& needs, confirmed by
+        // this failing to compile without it. No std::type_identity_t
+        // wrapping needed here the way Variant's own in_place_type_t
+        // reference constructor needs it: T is already fixed as this
+        // Option's own class template parameter, never separately
+        // deduced from std::in_place_t (which, unlike
+        // std::in_place_type_t<T>, carries no type of its own).
+        explicit Option(std::in_place_t,
+                        T referent) noexcept(noexcept(Inner(std::in_place_type<Some<T>>,
+                                                            std::forward<T>(referent))))
             requires std::is_reference_v<T>
-        {
-            return Option(Inner::template create<Some<T>>(std::forward<T>(referent)));
-        }
-
-        static fn empty() noexcept(noexcept(Inner::template create<None>()) &&
-                                   std::is_nothrow_move_constructible_v<Inner>) -> Option {
-            return Option(Inner::template create<None>());
+            : inner(std::in_place_type<Some<T>>, std::forward<T>(referent)) {
         }
 
         fn has_value() const noexcept -> bool {
@@ -255,10 +276,6 @@ namespace niches {
             } else {
                 return std::move(*s);
             }
-        }
-
-        explicit Option(Inner inner) noexcept(std::is_nothrow_move_constructible_v<Inner>)
-            : inner(std::move(inner)) {
         }
 
         Inner inner;
