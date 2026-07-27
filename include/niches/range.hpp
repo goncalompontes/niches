@@ -4,9 +4,11 @@
 
 #ifndef NICHES_RANGE_H
 #define NICHES_RANGE_H
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <meta>
 #include <type_traits>
 
@@ -187,6 +189,128 @@ namespace niches {
     struct Niche<T> {
         static constexpr let range = find_niche<T>();
         static constexpr let has_niche = range.width != 0;
+    };
+
+    // cv-qualification never changes a type's valid-value semantics or
+    // its size/alignment, so a cv-qualified alternative transparently
+    // inherits its unqualified counterpart's niche - without these,
+    // e.g. `const bool` silently reported has_niche=false, since
+    // Niche<bool>'s specialization only ever matched the exact
+    // unqualified type. Guarded by if constexpr rather than a bare
+    // ternary: Niche<T>::range doesn't exist at all on the primary
+    // template (has_niche=false, no range member), so unconditionally
+    // referencing it would be a hard error whenever the underlying T
+    // has no niche, not just a false runtime branch.
+    template <typename T> struct Niche<const T> {
+        static constexpr let has_niche = Niche<T>::has_niche;
+        static constexpr let range = [] {
+            if constexpr (Niche<T>::has_niche) {
+                return Niche<T>::range;
+            } else {
+                return Range::create(0, 0, 0, 0);
+            }
+        }();
+    };
+
+    template <typename T> struct Niche<volatile T> {
+        static constexpr let has_niche = Niche<T>::has_niche;
+        static constexpr let range = [] {
+            if constexpr (Niche<T>::has_niche) {
+                return Niche<T>::range;
+            } else {
+                return Range::create(0, 0, 0, 0);
+            }
+        }();
+    };
+
+    template <typename T> struct Niche<const volatile T> {
+        static constexpr let has_niche = Niche<T>::has_niche;
+        static constexpr let range = [] {
+            if constexpr (Niche<T>::has_niche) {
+                return Niche<T>::range;
+            } else {
+                return Range::create(0, 0, 0, 0);
+            }
+        }();
+    };
+
+    // A C-style array isn't a class type, so it's excluded from the
+    // generic struct-derive path above even when its element type has a
+    // niche - delegates to the element type's own niche unchanged, since
+    // element 0 sits at the array's own offset by definition. Multi-
+    // dimensional arrays (T[N][M], "array of N T[M]s") fall out for free
+    // once this exists, with no separate specialization needed.
+    template <typename T, std::size_t N> struct Niche<T[N]> {
+        static_assert(N > 0, "a zero-length array has no element to derive a niche from");
+        static constexpr let has_niche = Niche<T>::has_niche;
+        static constexpr let range = [] {
+            if constexpr (Niche<T>::has_niche) {
+                return Niche<T>::range;
+            } else {
+                return Range::create(0, 0, 0, 0);
+            }
+        }();
+    };
+
+    // Hand-written rather than relying on reflecting into std::array's
+    // implementation-defined internal layout (version/implementation
+    // fragile) - delegates to the element type's own niche, same as
+    // Niche<T[N]>. The assumption this relies on (std::array<T, N>'s
+    // storage starts at the array object's own address, same as a raw
+    // array) is checked using only std::array's public API in a
+    // permanent regression test, not just a one-time verification.
+    template <typename T, std::size_t N> struct Niche<std::array<T, N>> {
+        static_assert(N > 0, "a zero-length array has no element to derive a niche from");
+        static constexpr let has_niche = Niche<T>::has_niche;
+        static constexpr let range = [] {
+            if constexpr (Niche<T>::has_niche) {
+                return Niche<T>::range;
+            } else {
+                return Range::create(0, 0, 0, 0);
+            }
+        }();
+    };
+
+    // std::reference_wrapper<T> has no default constructor and is only
+    // constructible from a T&, so it's structurally guaranteed to never
+    // hold a null pointer internally - same "always safe" reasoning as
+    // NonZero<T>/NonNull<T>, hand-written the same way (not derived via
+    // reflection into its private internals).
+    template <typename T> struct Niche<std::reference_wrapper<T>> {
+        static constexpr let has_niche = true;
+        static constexpr let range =
+            Range::create(0, sizeof(void*), 1, all_ones_mask(sizeof(void*)));
+    };
+
+    // A reference can never be null/unbound in a well-formed program -
+    // same "structurally guaranteed non-null" reasoning as NonNull<T>.
+    // Width is deliberately sizeof(T*), NOT sizeof(T&): sizeof applied to
+    // a reference *type* yields the referent's size per the standard,
+    // not the reference's own pointer-sized representation - a mistake
+    // that would silently produce the right answer whenever the referent
+    // happens to also be pointer-sized (e.g. double&) and only actually
+    // corrupt data for smaller referents, which is exactly why this is
+    // regression-tested with a small referent (int&) specifically. This
+    // relies on a reference's object representation being a plain
+    // pointer under the Itanium ABI - not a portable guarantee in
+    // general, but a safe one here given this project's hard, permanent
+    // GCC-only constraint.
+    //
+    // Note this is a distinct concern from Variant's own support for
+    // holding a reference-typed *alternative* (see variant.hpp's
+    // StorageRepresentation): this specialization is what lets a STRUCT
+    // MEMBER of reference type contribute a derived niche through the
+    // generic struct-derive path above, discovered via reflection -
+    // Variant's reference-alternative support has no dependency on this
+    // existing at all.
+    template <typename T> struct Niche<T&> {
+        static constexpr let has_niche = true;
+        static constexpr let range = Range::create(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
+    };
+
+    template <typename T> struct Niche<T&&> {
+        static constexpr let has_niche = true;
+        static constexpr let range = Range::create(0, sizeof(T*), 1, all_ones_mask(sizeof(T*)));
     };
 
     // Total bit patterns representable in `width` bytes, mod 2^64: for

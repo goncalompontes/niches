@@ -1,7 +1,9 @@
 #include <doctest/doctest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -498,6 +500,102 @@ TEST_CASE("Niche<NonNull<T>> excludes exactly the null pointer value") {
     // the same formula the implementation uses.
     CHECK(range.valid_start == 1);
     CHECK(range.valid_end == niches::all_ones_mask(sizeof(int*)));
+}
+
+TEST_CASE("Niche<const T>/Niche<volatile T>/Niche<const volatile T> forward transparently to the "
+          "unqualified type's own niche") {
+    CHECK(niches::Niche<const bool>::has_niche);
+    CHECK(niches::Niche<const bool>::range.valid_end == 1);
+    CHECK(niches::Niche<volatile bool>::has_niche);
+    CHECK(niches::Niche<const volatile bool>::has_niche);
+    // a type with no niche either way must still correctly report false,
+    // not just happen to compile
+    CHECK_FALSE(niches::Niche<const int>::has_niche);
+}
+
+TEST_CASE("Niche<T[N]> delegates to the element type's own niche, including through multiple "
+          "array dimensions") {
+    CHECK(niches::Niche<bool[4]>::has_niche);
+    CHECK(niches::Niche<bool[4]>::range.offset == 0); // element 0 sits at the array's own offset
+    // multi-dimensional: bool[3][4] is "array of 3 bool[4]"s, and
+    // Niche<bool[4]> already exists, so this falls out for free with no
+    // separate specialization needed.
+    CHECK(niches::Niche<bool[3][4]>::has_niche);
+    CHECK_FALSE(niches::Niche<int[4]>::has_niche);
+}
+
+TEST_CASE("Niche<std::array<T, N>> delegates to the element type's own niche, verified against "
+          "std::array's own layout guarantee using only its public API") {
+    CHECK(niches::Niche<std::array<bool, 4>>::has_niche);
+
+    std::array<bool, 4> arr{};
+    // Permanent regression check, not a one-time verification: confirms
+    // the assumption Niche<std::array<T,N>> relies on (storage starts at
+    // the array object's own address, same as a raw array) without
+    // reflecting into any implementation-defined internals.
+    CHECK(reinterpret_cast<const void*>(arr.data()) == reinterpret_cast<const void*>(&arr));
+}
+
+TEST_CASE("Niche<std::reference_wrapper<T>> excludes exactly the null pointer value, verified "
+          "against its own layout using only its public API") {
+    CHECK(niches::Niche<std::reference_wrapper<int>>::has_niche);
+    CHECK(niches::Niche<std::reference_wrapper<int>>::range.width == sizeof(void*));
+
+    int x = 5;
+    std::reference_wrapper<int> rw(x);
+    // Permanent regression check: confirms reference_wrapper is stored as
+    // a plain pointer, without reflecting into its private internals.
+    CHECK(reinterpret_cast<const void*>(&rw.get()) == *reinterpret_cast<int* const*>(&rw));
+}
+
+TEST_CASE("Niche<T&>/Niche<T&&> use sizeof(T*), not sizeof(T&), for their width - a small "
+          "referent specifically, since a mixup would silently produce the right answer for a "
+          "pointer-sized referent like double&") {
+    CHECK(niches::Niche<int&>::has_niche);
+    CHECK(niches::Niche<int&>::range.width == sizeof(void*));
+    CHECK(niches::Niche<int&&>::has_niche);
+    CHECK(niches::Niche<int&&>::range.width == sizeof(void*));
+}
+
+TEST_CASE("a struct member of reference type contributes a derived niche through the existing "
+          "generic struct-derive path, discovered via reflection") {
+    struct HasRefMember {
+        int x;
+        int& r;
+        double y;
+    };
+    CHECK(std::is_trivially_copyable_v<HasRefMember>);
+    CHECK(niches::Niche<HasRefMember>::has_niche);
+    CHECK(niches::Niche<HasRefMember>::range.offset == offsetof(HasRefMember, r));
+    CHECK(niches::Niche<HasRefMember>::range.width == sizeof(void*));
+}
+
+TEST_CASE("multiple reference members in one struct: first found wins, same convention as any "
+          "other niche-bearing member") {
+    struct MultiRefMembers {
+        int& first;
+        double& second;
+    };
+    CHECK(std::is_trivially_copyable_v<MultiRefMembers>);
+    CHECK(niches::Niche<MultiRefMembers>::has_niche);
+    CHECK(niches::Niche<MultiRefMembers>::range.offset == offsetof(MultiRefMembers, first));
+}
+
+TEST_CASE("a reference member alongside a virtual base still derives correctly, once opted in") {
+    struct VBaseNoNiche {
+        int payload;
+    };
+    struct WithVBaseAndRef : virtual VBaseNoNiche, niches::DeriveNiche {
+        int& r;
+        int payload;
+    };
+    // virtual inheritance alone makes this non-trivially-copyable, same
+    // reasoning as VirtualDerivedNoOtherNiche above - needs DeriveNiche
+    // to be considered for derivation at all.
+    CHECK_FALSE(std::is_trivially_copyable_v<WithVBaseAndRef>);
+    CHECK(niches::AllowNicheDerivation<WithVBaseAndRef>::value);
+    CHECK(niches::Niche<WithVBaseAndRef>::has_niche);
+    CHECK(niches::Niche<WithVBaseAndRef>::range.offset == offsetof(WithVBaseAndRef, r));
 }
 
 TEST_CASE("Niche<T> derives from a niche-bearing member for aggregate types") {
