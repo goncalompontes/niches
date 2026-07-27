@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <compare>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -100,6 +103,32 @@ namespace niches {
     template <typename T>
     inline constexpr let effective_payload_size = std::is_empty_v<T> ? std::size_t{0} : sizeof(T);
 
+    // Mirrors std::variant_npos - the index() a Variant<Ts...> reports
+    // while valueless_by_exception(), never a real alternative's index
+    // (index_of_v is always < sizeof...(Ts), an astronomically smaller
+    // value than this for any realistic alternative count).
+    inline constexpr let variant_npos = static_cast<std::size_t>(-1);
+
+    // Whether Variant<Ts...> needs to reserve a "valueless" state at all -
+    // true only when some alternative's move or copy construction could
+    // actually throw. When false, every construct<T>(Args...) call this
+    // Variant ever makes is required (via a static_assert at the call
+    // site) to be nothrow, so there's genuinely no window where a throw
+    // could leave the Variant without a live value - no extra state, no
+    // extra branch, no extra niche/discriminant capacity, matching this
+    // library's original zero-overhead design exactly for the common case
+    // of plain, nothrow-movable payloads.
+    //
+    // Copy-throwing only counts when Ts... actually supports copying at
+    // all (some alternative not being copy-constructible just means this
+    // Variant has no copy constructor/assignment to begin with - see
+    // Variant's own requires clauses - so a throwing copy that can never
+    // be invoked isn't a real exception-safety risk).
+    template <typename... Ts>
+    inline constexpr let needs_valueless_v = !(std::is_nothrow_move_constructible_v<Ts> && ...) ||
+                                             ((std::is_copy_constructible_v<Ts> && ...) &&
+                                              !(std::is_nothrow_copy_constructible_v<Ts> && ...));
+
     // Which of Ts... is the "donor": the largest by sizeof, first one found
     // on a tie - mirroring rustc's own primary heuristic of searching the
     // largest variant's fields for a usable niche, rather than an
@@ -133,6 +162,14 @@ namespace niches {
         static constexpr let donor = donor_index<Ts...>();
         using Donor = std::tuple_element_t<donor, std::tuple<Ts...>>;
 
+        // Whether this Variant needs to be able to represent a
+        // "valueless" state - see needs_valueless_v above - and, when it
+        // does, how many extra distinct states that costs on top of
+        // sizeof...(Ts): exactly one, a single reserved pattern beyond
+        // every alternative's own tag/sentinel.
+        static constexpr let needs_valueless = needs_valueless_v<Ts...>;
+        static constexpr let extra_states = needs_valueless ? std::size_t{1} : std::size_t{0};
+
         template <std::size_t I = 0> static constexpr fn all_others_fit(Range niche) -> bool {
             if constexpr (I >= sizeof...(Ts)) {
                 return true;
@@ -147,21 +184,30 @@ namespace niches {
         }
 
         // The sizeof...(Ts) == 1 branch must come first and short-circuit
-        // unconditionally: it's the one case where niche_optimizable can
-        // be true even though the donor has no niche of its own (e.g.
-        // Variant<int> - int has no niche, but a single alternative is
-        // unconditionally active, so there's nothing to discriminate
-        // regardless). Every other branch here assumes reaching it means
-        // Niche<Donor>::has_niche is true, and Niche<Donor>::range only
-        // exists as a member when that's the case.
+        // unconditionally when a valueless state isn't needed: that's the
+        // one case where niche_optimizable can be true even though the
+        // donor has no niche of its own (e.g. Variant<int> - int has no
+        // niche, but a single alternative is unconditionally active, so
+        // there's nothing to discriminate regardless). When a valueless
+        // state IS needed, even a single-alternative Variant needs at
+        // least one spare pattern to represent it, so it falls through to
+        // the same niche-availability check as the multi-alternative
+        // case below (available() >= extra_states, i.e. >= 1) - a real,
+        // if narrow, deviation from "single alternative is always free"
+        // for this specific combination (a lone alternative whose move or
+        // copy can throw, and which has no niche of its own to spare a
+        // pattern from). Every other branch here assumes reaching it
+        // means Niche<Donor>::has_niche is true, and Niche<Donor>::range
+        // only exists as a member when that's the case.
         static constexpr let niche_optimizable = [] {
-            if constexpr (sizeof...(Ts) == 1) {
+            if constexpr (sizeof...(Ts) == 1 && !needs_valueless) {
                 return true;
             } else if constexpr (!Niche<Donor>::has_niche) {
                 return false;
             } else {
                 constexpr let niche = Niche<Donor>::range;
-                return available(niche) >= sizeof...(Ts) - 1 && all_others_fit<0>(niche);
+                return available(niche) >= sizeof...(Ts) - 1 + extra_states &&
+                       all_others_fit<0>(niche);
             }
         }();
     };
@@ -307,7 +353,8 @@ namespace niches {
         // rely on forward-referencing Variant's own, later-declared
         // storage_align member from within an earlier using-declaration.
         using Layout = VariantLayout<Ts...>;
-        using Discriminant = DiscriminantType<sizeof...(Ts), Layout::storage_align>;
+        using Discriminant =
+            DiscriminantType<sizeof...(Ts) + Layout::extra_states, Layout::storage_align>;
         static constexpr let is_niche_optimized = Layout::niche_optimizable;
 
         // Constructs T in place from Args..., forwarded directly into its
@@ -362,17 +409,68 @@ namespace niches {
             return v;
         }
 
-        Variant(const Variant&) = delete;
-        fn operator=(const Variant&)->Variant& = delete;
+        // Only offered at all when every alternative is copy-
+        // constructible - this library's public API is entirely type-
+        // based, and a reference alternative copies as a pointer copy
+        // (see copy_construct_at), so there's nothing structural
+        // blocking it the way move-only semantics normally would; it's
+        // purely conditional on the payload types themselves. Delegates
+        // to the private default constructor for the same reason the
+        // move constructor does below - see its own comment.
+        Variant(const Variant& other) noexcept((std::is_nothrow_copy_constructible_v<Ts> && ...))
+            requires(std::is_copy_constructible_v<Ts> && ...)
+            : Variant() {
+            self->copy_construct_from(other);
+        }
 
-        Variant(Variant&& other) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...)) {
+        fn operator=(const Variant& other) noexcept((std::is_nothrow_copy_constructible_v<Ts> &&
+                                                     ...))
+            ->Variant&
+            requires(std::is_copy_constructible_v<Ts> && ...)
+        {
+            if (self != &other) {
+                self->destroy();
+                if constexpr (Layout::needs_valueless) {
+                    self->mark_valueless();
+                }
+                self->copy_construct_from(other);
+            }
+            return *self;
+        }
+
+        // Delegates to the private default constructor rather than
+        // leaving storage_ untouched before move_construct_from runs:
+        // Variant()'s body already establishes the safe valueless
+        // baseline when needed (see its own comment) - without that, a
+        // throw partway through move_construct_from here (only possible
+        // when needs_valueless, from a Ts... whose move can genuinely
+        // throw) would leave storage_'s indeterminate bytes to be
+        // misread as some alternative's tag once this half-constructed
+        // Variant's destructor runs during unwinding, the exact same
+        // hazard create<T> guards against.
+        Variant(Variant&& other) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
+            : Variant() {
             self->move_construct_from(other);
         }
 
+        // Marks self valueless immediately after destroying the old
+        // value, before attempting to construct the new one - the old
+        // value is gone either way at this point, so this is always a
+        // safe state to be in, and it closes the same window construct<T>
+        // guards against for its own construction, one level up: without
+        // this, a throw inside move_construct_from (again, only possible
+        // when needs_valueless) would leave self's discriminant/niche
+        // bytes still pointing at the just-destroyed old alternative,
+        // and the next time self is destroyed (e.g. when its own scope
+        // ends), that stale tag would drive a second, genuine double-free
+        // of the same already-destroyed object.
         fn operator=(Variant&& other) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
             ->Variant& {
             if (self != &other) {
                 self->destroy();
+                if constexpr (Layout::needs_valueless) {
+                    self->mark_valueless();
+                }
                 self->move_construct_from(other);
             }
             return *self;
@@ -384,6 +482,145 @@ namespace niches {
 
         fn index() const noexcept -> std::size_t {
             return self->active_index();
+        }
+
+        // Mirrors std::variant<Ts...>::valueless_by_exception(): true
+        // only for a Variant that reserves the extra state to begin with
+        // (Layout::needs_valueless) and is currently in it - a Variant
+        // where every alternative's move (and, if copyable, copy) is
+        // nothrow can never actually reach this, so it's a compile-time
+        // constant false there, not a runtime check.
+        fn valueless_by_exception() const noexcept -> bool {
+            if constexpr (Layout::needs_valueless) {
+                return self->active_index() == variant_npos;
+            } else {
+                return false;
+            }
+        }
+
+        // Mirrors std::variant<Ts...>::swap: the same-alternative case
+        // swaps the underlying values directly via their own swap (ADL,
+        // falling back to std::swap) rather than exchanging whole
+        // Variants - both cheaper and, for types with their own
+        // specialized swap, whatever exception guarantee that provides.
+        // Different alternatives (or either side valueless) fall back to
+        // a plain move-based three-way exchange, relying on Variant's
+        // own move constructor/assignment - already exception-safe via
+        // the valueless mechanism above, so this doesn't need its own
+        // separate safety net.
+        fn swap(Variant& other) noexcept((std::is_nothrow_swappable_v<Ts> && ...) &&
+                                         (std::is_nothrow_move_constructible_v<Ts> && ...))
+            -> void {
+            if (self == &other) {
+                return;
+            }
+            let self_active = self->active_index();
+            let other_active = other.active_index();
+            if (self_active == other_active) {
+                if constexpr (Layout::needs_valueless) {
+                    if (self_active == variant_npos) {
+                        return;
+                    }
+                }
+                self->template swap_same_index<0>(other, self_active);
+                return;
+            }
+            Variant tmp(std::move(other));
+            other = std::move(*self);
+            *self = std::move(tmp);
+        }
+
+        // Requires every alternative to support == (an ad-hoc concept
+        // check rather than std::equality_comparable, which also demands
+        // != and a handful of other things this doesn't need) - mirrors
+        // std::variant<Ts...>::operator==: differing index means
+        // unequal without ever touching either payload (including the
+        // case where one side is valueless and the other isn't - no
+        // valid index equals variant_npos, so that falls out for free),
+        // and two valueless Variants of the same type compare equal to
+        // each other without comparing anything else.
+        fn operator==(const Variant& other) const->bool
+            requires(requires(const Ts& a, const Ts& b) {
+                { a == b } -> std::convertible_to<bool>;
+            } && ...)
+        {
+            let self_active = self->active_index();
+            if (self_active != other.active_index()) {
+                return false;
+            }
+            if constexpr (Layout::needs_valueless) {
+                if (self_active == variant_npos) {
+                    return true;
+                }
+            }
+            return self->template equals_at<0>(other, self_active);
+        }
+
+        fn operator!=(const Variant& other) const->bool
+            requires(requires(const Ts& a, const Ts& b) {
+                { a == b } -> std::convertible_to<bool>;
+            } && ...)
+        {
+            return !(*self == other);
+        }
+
+        // operator<=> is a free function below (see its own comment for
+        // why it can't be a member the way ==/!= above are) - compare_at,
+        // the per-index dispatch it needs, is exposed as a public method
+        // for exactly that reason too.
+        template <std::size_t Base, typename Ordering>
+        fn compare_at(const Variant& other, std::size_t active) const -> Ordering {
+            constexpr let n = sizeof...(Ts);
+#define NICHES_CMP_CASE(I)                                                                         \
+    case (Base + (I)):                                                                             \
+        if constexpr ((Base + (I)) < n) {                                                          \
+            constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
+            return Ordering(self->template payload_ref<idx>() <=>                                  \
+                            other.template payload_ref<idx>());                                    \
+        } else {                                                                                   \
+            return Ordering(std::strong_ordering::equal);                                          \
+        }
+            switch (active) {
+                NICHES_CMP_CASE(0)
+                NICHES_CMP_CASE(1)
+                NICHES_CMP_CASE(2)
+                NICHES_CMP_CASE(3)
+                NICHES_CMP_CASE(4)
+                NICHES_CMP_CASE(5)
+                NICHES_CMP_CASE(6)
+                NICHES_CMP_CASE(7)
+                NICHES_CMP_CASE(8)
+                NICHES_CMP_CASE(9)
+                NICHES_CMP_CASE(10)
+                NICHES_CMP_CASE(11)
+                NICHES_CMP_CASE(12)
+                NICHES_CMP_CASE(13)
+                NICHES_CMP_CASE(14)
+                NICHES_CMP_CASE(15)
+                NICHES_CMP_CASE(16)
+                NICHES_CMP_CASE(17)
+                NICHES_CMP_CASE(18)
+                NICHES_CMP_CASE(19)
+                NICHES_CMP_CASE(20)
+                NICHES_CMP_CASE(21)
+                NICHES_CMP_CASE(22)
+                NICHES_CMP_CASE(23)
+                NICHES_CMP_CASE(24)
+                NICHES_CMP_CASE(25)
+                NICHES_CMP_CASE(26)
+                NICHES_CMP_CASE(27)
+                NICHES_CMP_CASE(28)
+                NICHES_CMP_CASE(29)
+                NICHES_CMP_CASE(30)
+                NICHES_CMP_CASE(31)
+            default:
+                if constexpr (Base + dispatch_switch_chunk < n) {
+                    return self->template compare_at<Base + dispatch_switch_chunk, Ordering>(
+                        other, active);
+                }
+                return Ordering(std::strong_ordering::equal);
+            }
+#undef NICHES_CMP_CASE
         }
 
         // Only meaningful (and only ever called) when !is_niche_optimized -
@@ -455,6 +692,15 @@ namespace niches {
                 (std::is_same_v<R, std::invoke_result_t<decltype(ovl)&, SelfMatchArg<Self, Ts>>> &&
                  ...),
                 "match() closures must all return the same type");
+            // Unlike holds<T>()/if_let<T>() (which degrade gracefully -
+            // no index equals npos, so they simply report "not this
+            // one"), match_dispatch_switch requires a genuinely valid
+            // index; assert rather than throw to keep this usable under
+            // -fno-exceptions - a Variant that never needs a valueless
+            // state (the common case) can never actually trip this, so
+            // it costs nothing there beyond the assert() call itself.
+            assert(!that.valueless_by_exception() &&
+                   "match() called on a valueless_by_exception() Variant");
             return std::forward<Self>(that).template match_dispatch_switch<0>(ovl,
                                                                               that.active_index());
         }
@@ -502,7 +748,25 @@ namespace niches {
         }
 
         private:
-        Variant() noexcept = default;
+        // Establishes a safe, recognizable baseline before any payload
+        // exists at all - matters specifically for create<T>: a freshly
+        // default-constructed Variant here has no live alternative yet,
+        // and storage_ is otherwise indeterminate (a plain unsigned
+        // char[] member, never initialized by this constructor). Without
+        // marking it valueless up front, a throw during the construction
+        // that follows (see construct<T> below) would leave storage_'s
+        // indeterminate bytes to be misread as *some* alternative's tag
+        // by sheer chance when this Variant's destructor eventually runs
+        // - calling a destructor on memory that was never actually
+        // constructed. When needs_valueless is false, this is a no-op
+        // (there's no such state to mark, and none is needed - every
+        // construct<T> call this Variant makes is required to be
+        // nothrow), so the constructor stays exactly as cheap as before.
+        Variant() noexcept {
+            if constexpr (Layout::needs_valueless) {
+                self->mark_valueless();
+            }
+        }
 
         // The niche field's bytes are read/written as a plain memcpy'd
         // integer rather than through a typed pointer: it may straddle
@@ -721,13 +985,91 @@ namespace niches {
             }
         }
 
+        // Marks this Variant as holding no live alternative at all - the
+        // one extra state Layout::needs_valueless reserves, one past
+        // every real alternative's own tag/sentinel (rank
+        // sizeof...(Ts) - 1, which no alternative ever claims - see
+        // non_donor_rank/mark_active above). Only ever called when
+        // needs_valueless is true - niche_optimizable/Discriminant's own
+        // width only actually reserve room for this value in that case.
+        fn mark_valueless() noexcept -> void {
+            if constexpr (!is_niche_optimized) {
+                self->index_ = static_cast<Discriminant>(sizeof...(Ts));
+            } else {
+                constexpr let niche = Niche<typename Layout::Donor>::range;
+                self->write_bytes(&self->storage_[niche.offset], niche.width,
+                                  nth_spare_value(niche, sizeof...(Ts) - 1));
+            }
+        }
+
+        // T(Args...) might throw partway through, so this either has to
+        // guarantee it can't (Tier A below, taken whenever that's
+        // provably true), or make sure a throw can never leave *self
+        // pointing at a "live" alternative that was never actually
+        // constructed - the bug this whole mechanism exists to close
+        // (confirmed, before this existed, via a real double-free under
+        // ASan: mark the tag active, then let placement-new throw, then
+        // let the destructor run ~T() on memory that was never
+        // constructed).
+        //
+        // Three tiers, not two - the middle one matters in practice far
+        // more than it might look: is_nothrow_constructible_v is often
+        // false for perfectly safe, ordinary types simply because their
+        // author didn't bother writing `noexcept` on a hand-written
+        // constructor whose body obviously can't throw (e.g.
+        // `Point(int x, int y) : x(x), y(y) {}`) - confirmed hitting
+        // this for real against this project's own existing test suite.
+        // Rejecting all of those at compile time (tier C's static_assert)
+        // would make the safety net far more annoying than it's worth.
+        //
+        //  - Tier A (T(Args...) provably nothrow): direct construction,
+        //    no temporary, exactly the original zero-overhead design.
+        //  - Tier B (T(Args...) might throw, but T's own move
+        //    constructor is provably nothrow): build T on the stack
+        //    first - a throw there can't touch this Variant's storage_
+        //    at all (this also sidesteps a subtlety specific to the
+        //    donor alternative, whose own bytes double as the niche
+        //    field: constructing it in place could leave a genuinely
+        //    indeterminate pattern there if its constructor threw
+        //    partway through) - then move it into storage, which is
+        //    guaranteed not to throw, so there's no remaining risk
+        //    window to protect and no valueless marking needed at all,
+        //    regardless of whether this Variant reserves that state.
+        //  - Tier C (both might throw): same as Tier B, but self is
+        //    marked valueless immediately before the move into storage,
+        //    since that move is the one remaining thing that could
+        //    throw - if it does, self stays valueless rather than
+        //    pointing at a half-constructed object, exactly mirroring
+        //    std::variant's own documented behavior for that same worst
+        //    case. Reaching this tier at all implies T's move isn't
+        //    nothrow, which by definition (needs_valueless_v) already
+        //    means this Variant reserved the state being relied on here
+        //    - the static_assert is a sanity check, not a real
+        //    constraint ordinary callers can trip.
         template <typename T, typename... Args>
             requires(!std::is_reference_v<T>)
         fn construct(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) -> void {
             constexpr let i = index_of_v<T, Ts...>;
-            self->template mark_active<i>();
             constexpr let offset = payload_offset<i>();
-            ::new (static_cast<void*>(&self->storage_[offset])) T(std::forward<Args>(args)...);
+            if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
+                self->template mark_active<i>();
+                ::new (static_cast<void*>(&self->storage_[offset])) T(std::forward<Args>(args)...);
+            } else if constexpr (std::is_nothrow_move_constructible_v<T>) {
+                T tmp(std::forward<Args>(args)...);
+                self->template mark_active<i>();
+                ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(tmp));
+            } else {
+                static_assert(
+                    Layout::needs_valueless,
+                    "T(Args...) can throw and T's own move constructor isn't nothrow either, but "
+                    "this Variant has no valueless-state safety net - this should be unreachable, "
+                    "since needs_valueless_v is defined to be true whenever any alternative's move "
+                    "constructor isn't nothrow.");
+                T tmp(std::forward<Args>(args)...);
+                self->mark_valueless();
+                ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(tmp));
+                self->template mark_active<i>();
+            }
         }
 
         // Stores a pointer to the referent instead of placement-newing T -
@@ -759,35 +1101,58 @@ namespace niches {
         // naming it.
         fn active_index() const noexcept -> std::size_t {
             if constexpr (!is_niche_optimized) {
+                if constexpr (Layout::needs_valueless) {
+                    if (self->index_ == static_cast<Discriminant>(sizeof...(Ts))) {
+                        return variant_npos;
+                    }
+                }
                 return static_cast<std::size_t>(self->index_);
-            } else if constexpr (sizeof...(Ts) == 1) {
+            } else if constexpr (sizeof...(Ts) == 1 && !Layout::needs_valueless) {
                 return 0;
             } else {
                 constexpr let niche = Niche<typename Layout::Donor>::range;
                 let tag = read_bytes(&self->storage_[niche.offset], niche.width);
-                if (value_in_range(tag, niche.valid_start, niche.valid_end)) {
-                    return Layout::donor;
+                if constexpr (sizeof...(Ts) == 1) {
+                    // needs_valueless is true here (the branch above
+                    // already ruled out the alternative) - the donor's
+                    // own valid range means it's active, and the sole
+                    // reserved spare pattern (rank 0, nothing else
+                    // claims it when there are no non-donor
+                    // alternatives at all) means valueless.
+                    return value_in_range(tag, niche.valid_start, niche.valid_end) ? 0
+                                                                                   : variant_npos;
+                } else {
+                    if (value_in_range(tag, niche.valid_start, niche.valid_end)) {
+                        return Layout::donor;
+                    }
+                    // non_donor_sentinel<I>() hands out tags as a dense,
+                    // contiguous run - (niche.valid_end + 1 +
+                    // non_donor_rank<I>()) mod total - starting right
+                    // after the donor's own valid range (see
+                    // nth_spare_value in range.hpp). That means the rank
+                    // a given tag corresponds to is recoverable by
+                    // subtracting the run's start and masking to the
+                    // run's width (total is always a power of two, or 0
+                    // meaning "the donor's own range is the only thing
+                    // excluded, so every remaining uint64_t value is
+                    // fair game and natural 64-bit wraparound already is
+                    // mod 2^64") - one subtraction and one AND, rather
+                    // than walking every alternative's sentinel one
+                    // equality test at a time. niche/total/mask stay
+                    // local `constexpr let`s (not a helper's own
+                    // parameter) so this arithmetic is guaranteed to fold
+                    // at compile time rather than merely hoping the
+                    // compiler inlines it.
+                    constexpr let total = total_patterns(niche.width);
+                    constexpr let mask = total == 0 ? ~std::uint64_t{0} : (total - 1);
+                    let rank = (tag - niche.valid_end - 1) & mask;
+                    if constexpr (Layout::needs_valueless) {
+                        if (rank == sizeof...(Ts) - 1) {
+                            return variant_npos;
+                        }
+                    }
+                    return self->template rank_to_index_switch<0>(rank);
                 }
-                // non_donor_sentinel<I>() hands out tags as a dense,
-                // contiguous run - (niche.valid_end + 1 +
-                // non_donor_rank<I>()) mod total - starting right after
-                // the donor's own valid range (see nth_spare_value in
-                // range.hpp). That means the rank a given tag corresponds
-                // to is recoverable by subtracting the run's start and
-                // masking to the run's width (total is always a power of
-                // two, or 0 meaning "the donor's own range is the only
-                // thing excluded, so every remaining uint64_t value is
-                // fair game and natural 64-bit wraparound already is mod
-                // 2^64") - one subtraction and one AND, rather than
-                // walking every alternative's sentinel one equality test
-                // at a time. niche/total/mask stay local `constexpr
-                // let`s (not a helper's own parameter) so this arithmetic
-                // is guaranteed to fold at compile time rather than
-                // merely hoping the compiler inlines it.
-                constexpr let total = total_patterns(niche.width);
-                constexpr let mask = total == 0 ? ~std::uint64_t{0} : (total - 1);
-                let rank = (tag - niche.valid_end - 1) & mask;
-                return self->template rank_to_index_switch<0>(rank);
             }
         }
 
@@ -879,8 +1244,32 @@ namespace niches {
 #undef NICHES_RANK_CASE
         }
 
-        fn move_construct_from(Variant& other) noexcept -> void {
-            self->template move_construct_at<0>(other, other.active_index());
+        // If other is itself valueless, self becomes valueless too rather
+        // than falling into move_construct_at's switch with an index no
+        // real alternative ever has - matches std::variant's own
+        // documented behavior for moving from a valueless source.
+        //
+        // NOT unconditionally noexcept: construct<T>'s Tier C path
+        // (see its own comment) can genuinely throw whenever
+        // Layout::needs_valueless is true, and a throw escaping a
+        // function actually marked noexcept calls std::terminate()
+        // immediately - bypassing any caller's try/catch entirely,
+        // regardless of this class's own valueless-state bookkeeping.
+        // Confirmed the hard way: an earlier version of this function
+        // (and move_construct_at below) was marked plain noexcept,
+        // and a genuine Tier C throw during move-assignment terminated
+        // the process instead of being caught, despite the Variant
+        // itself already being safely valueless by that point.
+        fn move_construct_from(Variant& other) noexcept((std::is_nothrow_move_constructible_v<Ts> &&
+                                                         ...)) -> void {
+            let other_active = other.active_index();
+            if constexpr (Layout::needs_valueless) {
+                if (other_active == variant_npos) {
+                    self->mark_valueless();
+                    return;
+                }
+            }
+            self->template move_construct_at<0>(other, other_active);
         }
 
         // Routes through construct<T> rather than placement-newing
@@ -900,7 +1289,8 @@ namespace niches {
         // chunk instead of an always-linear chain of recursively-
         // instantiated single-value `if`s.
         template <std::size_t Base>
-        fn move_construct_at(Variant& other, std::size_t active) noexcept -> void {
+        fn move_construct_at(Variant& other, std::size_t active) noexcept(
+            (std::is_nothrow_move_constructible_v<Ts> && ...)) -> void {
             constexpr let n = sizeof...(Ts);
 #define NICHES_MOVE_CASE(I)                                                                        \
     case (Base + (I)):                                                                             \
@@ -961,6 +1351,205 @@ namespace niches {
                 return;
             }
 #undef NICHES_MOVE_CASE
+        }
+
+        // Mirrors move_construct_from/move_construct_at exactly, copying
+        // instead of moving - only ever instantiated for a Variant whose
+        // Ts... are all copy-constructible (see the copy constructor/
+        // assignment operator's requires clause), so this never needs to
+        // compile, let alone run, for a move-only alternative.
+        fn copy_construct_from(const Variant& other) noexcept(
+            (std::is_nothrow_copy_constructible_v<Ts> && ...)) -> void {
+            let other_active = other.active_index();
+            if constexpr (Layout::needs_valueless) {
+                if (other_active == variant_npos) {
+                    self->mark_valueless();
+                    return;
+                }
+            }
+            self->template copy_construct_at<0>(other, other_active);
+        }
+
+        template <std::size_t Base>
+        fn copy_construct_at(const Variant& other, std::size_t active) noexcept(
+            (std::is_nothrow_copy_constructible_v<Ts> && ...)) -> void {
+            constexpr let n = sizeof...(Ts);
+#define NICHES_COPY_CASE(I)                                                                        \
+    case (Base + (I)):                                                                             \
+        if constexpr ((Base + (I)) < n) {                                                          \
+            constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
+            using T = std::tuple_element_t<idx, std::tuple<Ts...>>;                                \
+            constexpr let offset = payload_offset<idx>();                                          \
+            if constexpr (std::is_reference_v<T>) {                                                \
+                using Referent = std::remove_reference_t<T>;                                       \
+                Referent* ptr =                                                                    \
+                    *std::launder(reinterpret_cast<Referent* const*>(&other.storage_[offset]));    \
+                self->template construct<T>(static_cast<T>(*ptr));                                 \
+            } else {                                                                               \
+                self->template construct<T>(                                                       \
+                    *std::launder(reinterpret_cast<const T*>(&other.storage_[offset])));           \
+            }                                                                                      \
+            return;                                                                                \
+        } else {                                                                                   \
+            return;                                                                                \
+        }
+            switch (active) {
+                NICHES_COPY_CASE(0)
+                NICHES_COPY_CASE(1)
+                NICHES_COPY_CASE(2)
+                NICHES_COPY_CASE(3)
+                NICHES_COPY_CASE(4)
+                NICHES_COPY_CASE(5)
+                NICHES_COPY_CASE(6)
+                NICHES_COPY_CASE(7)
+                NICHES_COPY_CASE(8)
+                NICHES_COPY_CASE(9)
+                NICHES_COPY_CASE(10)
+                NICHES_COPY_CASE(11)
+                NICHES_COPY_CASE(12)
+                NICHES_COPY_CASE(13)
+                NICHES_COPY_CASE(14)
+                NICHES_COPY_CASE(15)
+                NICHES_COPY_CASE(16)
+                NICHES_COPY_CASE(17)
+                NICHES_COPY_CASE(18)
+                NICHES_COPY_CASE(19)
+                NICHES_COPY_CASE(20)
+                NICHES_COPY_CASE(21)
+                NICHES_COPY_CASE(22)
+                NICHES_COPY_CASE(23)
+                NICHES_COPY_CASE(24)
+                NICHES_COPY_CASE(25)
+                NICHES_COPY_CASE(26)
+                NICHES_COPY_CASE(27)
+                NICHES_COPY_CASE(28)
+                NICHES_COPY_CASE(29)
+                NICHES_COPY_CASE(30)
+                NICHES_COPY_CASE(31)
+            default:
+                if constexpr (Base + dispatch_switch_chunk < n) {
+                    self->template copy_construct_at<Base + dispatch_switch_chunk>(other, active);
+                }
+                return;
+            }
+#undef NICHES_COPY_CASE
+        }
+
+        // Only ever called once self and other are already confirmed to
+        // hold the same alternative - payload_ref<idx>() already handles
+        // a reference alternative uniformly (dereferencing to the
+        // referent), so swapping "whichever object each side refers to"
+        // isn't a separate case to write: it falls out of swapping
+        // whatever payload_ref<idx>() itself hands back, exactly like
+        // match()/if_let() already do.
+        template <std::size_t Base>
+        fn swap_same_index(Variant& other,
+                           std::size_t active) noexcept((std::is_nothrow_swappable_v<Ts> && ...))
+            -> void {
+            constexpr let n = sizeof...(Ts);
+#define NICHES_SWAP_CASE(I)                                                                        \
+    case (Base + (I)):                                                                             \
+        if constexpr ((Base + (I)) < n) {                                                          \
+            constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
+            using std::swap;                                                                       \
+            swap(self->template payload_ref<idx>(), other.template payload_ref<idx>());            \
+            return;                                                                                \
+        } else {                                                                                   \
+            return;                                                                                \
+        }
+            switch (active) {
+                NICHES_SWAP_CASE(0)
+                NICHES_SWAP_CASE(1)
+                NICHES_SWAP_CASE(2)
+                NICHES_SWAP_CASE(3)
+                NICHES_SWAP_CASE(4)
+                NICHES_SWAP_CASE(5)
+                NICHES_SWAP_CASE(6)
+                NICHES_SWAP_CASE(7)
+                NICHES_SWAP_CASE(8)
+                NICHES_SWAP_CASE(9)
+                NICHES_SWAP_CASE(10)
+                NICHES_SWAP_CASE(11)
+                NICHES_SWAP_CASE(12)
+                NICHES_SWAP_CASE(13)
+                NICHES_SWAP_CASE(14)
+                NICHES_SWAP_CASE(15)
+                NICHES_SWAP_CASE(16)
+                NICHES_SWAP_CASE(17)
+                NICHES_SWAP_CASE(18)
+                NICHES_SWAP_CASE(19)
+                NICHES_SWAP_CASE(20)
+                NICHES_SWAP_CASE(21)
+                NICHES_SWAP_CASE(22)
+                NICHES_SWAP_CASE(23)
+                NICHES_SWAP_CASE(24)
+                NICHES_SWAP_CASE(25)
+                NICHES_SWAP_CASE(26)
+                NICHES_SWAP_CASE(27)
+                NICHES_SWAP_CASE(28)
+                NICHES_SWAP_CASE(29)
+                NICHES_SWAP_CASE(30)
+                NICHES_SWAP_CASE(31)
+            default:
+                if constexpr (Base + dispatch_switch_chunk < n) {
+                    self->template swap_same_index<Base + dispatch_switch_chunk>(other, active);
+                }
+                return;
+            }
+#undef NICHES_SWAP_CASE
+        }
+
+        template <std::size_t Base>
+        fn equals_at(const Variant& other, std::size_t active) const -> bool {
+            constexpr let n = sizeof...(Ts);
+#define NICHES_EQ_CASE(I)                                                                          \
+    case (Base + (I)):                                                                             \
+        if constexpr ((Base + (I)) < n) {                                                          \
+            constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
+            return self->template payload_ref<idx>() == other.template payload_ref<idx>();         \
+        } else {                                                                                   \
+            return false;                                                                          \
+        }
+            switch (active) {
+                NICHES_EQ_CASE(0)
+                NICHES_EQ_CASE(1)
+                NICHES_EQ_CASE(2)
+                NICHES_EQ_CASE(3)
+                NICHES_EQ_CASE(4)
+                NICHES_EQ_CASE(5)
+                NICHES_EQ_CASE(6)
+                NICHES_EQ_CASE(7)
+                NICHES_EQ_CASE(8)
+                NICHES_EQ_CASE(9)
+                NICHES_EQ_CASE(10)
+                NICHES_EQ_CASE(11)
+                NICHES_EQ_CASE(12)
+                NICHES_EQ_CASE(13)
+                NICHES_EQ_CASE(14)
+                NICHES_EQ_CASE(15)
+                NICHES_EQ_CASE(16)
+                NICHES_EQ_CASE(17)
+                NICHES_EQ_CASE(18)
+                NICHES_EQ_CASE(19)
+                NICHES_EQ_CASE(20)
+                NICHES_EQ_CASE(21)
+                NICHES_EQ_CASE(22)
+                NICHES_EQ_CASE(23)
+                NICHES_EQ_CASE(24)
+                NICHES_EQ_CASE(25)
+                NICHES_EQ_CASE(26)
+                NICHES_EQ_CASE(27)
+                NICHES_EQ_CASE(28)
+                NICHES_EQ_CASE(29)
+                NICHES_EQ_CASE(30)
+                NICHES_EQ_CASE(31)
+            default:
+                if constexpr (Base + dispatch_switch_chunk < n) {
+                    return self->template equals_at<Base + dispatch_switch_chunk>(other, active);
+                }
+                return false;
+            }
+#undef NICHES_EQ_CASE
         }
 
         fn destroy() noexcept -> void {
@@ -1043,10 +1632,11 @@ namespace niches {
     //  - Niche-optimized storage has no separate tag; the field IS the
     //    donor's own niche field, and everything Variant<Ts...> itself
     //    considers "valid" is the donor's own valid range plus however
-    //    many sentinel patterns construct<T> hands out to the other
-    //    alternatives (always the first sizeof...(Ts) - 1 spare values,
-    //    by construction) - so from an outer consumer's perspective, the
-    //    new valid_end is simply the last sentinel actually consumed.
+    //    many sentinel patterns construct<T>/mark_valueless hand out
+    //    (the first sizeof...(Ts) - 1 spare values for the non-donor
+    //    alternatives, plus one more when Layout::needs_valueless, by
+    //    construction) - so from an outer consumer's perspective, the new
+    //    valid_end is simply the last such pattern actually consumed.
     //    Whatever's left beyond that remains a real niche, enabling
     //    further nesting exactly like any other leaf niche.
     //  - A single alternative with no niche of its own (e.g.
@@ -1065,7 +1655,7 @@ namespace niches {
             if constexpr (Layout::niche_optimizable) {
                 if constexpr (Niche<typename Layout::Donor>::has_niche) {
                     constexpr let donor_niche = Niche<typename Layout::Donor>::range;
-                    constexpr let consumed = sizeof...(Ts) - 1;
+                    constexpr let consumed = sizeof...(Ts) - 1 + Layout::extra_states;
                     constexpr let new_valid_end = consumed == 0
                                                       ? donor_niche.valid_end
                                                       : nth_spare_value(donor_niche, consumed - 1);
@@ -1076,12 +1666,85 @@ namespace niches {
                 }
             } else {
                 return Range::create(V::discriminant_offset(), sizeof(typename V::Discriminant), 0,
-                                     sizeof...(Ts) - 1);
+                                     sizeof...(Ts) - 1 + Layout::extra_states);
             }
         }();
         static constexpr let has_niche = available(range) > 0;
     };
+
+    // ADL-found free function, for unqualified `swap(a, b)` and
+    // std::swap-via-ADL callers - mirrors std::variant's own free swap.
+    template <typename... Ts>
+    fn swap(Variant<Ts...>& a, Variant<Ts...>& b) noexcept(noexcept(a.swap(b))) -> void {
+        a.swap(b);
+    }
+
+    // A genuinely free function template, unlike ==/!= above - deliberately
+    // mirroring libstdc++'s own std::variant<Ts...>::operator<=>, which is
+    // a free function for exactly this reason (confirmed by reading its
+    // actual source): std::compare_three_way_result_t<Ts> is ill-formed
+    // whenever some Ts doesn't support <=>, and a *member* function's
+    // return type is checked the moment Variant<Ts...> itself is
+    // instantiated, regardless of whether operator<=> is ever called - a
+    // requires clause only gates overload resolution, it doesn't defer
+    // that check (confirmed empirically: wrapping it in a dummy member
+    // template parameter does NOT help, since the return type still only
+    // depends on the *class's* Ts..., already fixed by the time the class
+    // is instantiated, not on the dummy parameter). A free function
+    // template's own Ts... are deduced fresh at each call, so its return
+    // type is only ever evaluated once overload resolution has already
+    // confirmed the requires clause holds for this specific
+    // instantiation. compare_at is exposed as a public method on Variant
+    // for this to call into (private access isn't available to a
+    // non-member, non-friend function).
+    template <typename... Ts>
+        requires(requires(const Ts& a, const Ts& b) { a <=> b; } && ...)
+    fn operator<=>(const Variant<Ts...>& lhs, const Variant<Ts...>& rhs)
+        ->std::common_comparison_category_t<std::compare_three_way_result_t<Ts>...> {
+        using Ordering = std::common_comparison_category_t<std::compare_three_way_result_t<Ts>...>;
+        if constexpr (VariantLayout<Ts...>::needs_valueless) {
+            let lhs_valueless = lhs.valueless_by_exception();
+            let rhs_valueless = rhs.valueless_by_exception();
+            if (lhs_valueless || rhs_valueless) {
+                if (lhs_valueless && rhs_valueless) {
+                    return Ordering(std::strong_ordering::equal);
+                }
+                return lhs_valueless ? Ordering(std::strong_ordering::less)
+                                     : Ordering(std::strong_ordering::greater);
+            }
+        }
+        if (let c = lhs.index() <=> rhs.index(); c != 0) {
+            return Ordering(c);
+        }
+        return lhs.template compare_at<0, Ordering>(rhs, lhs.index());
+    }
 } // namespace niches
+
+namespace std {
+    // Combines index()'s hash with the active value's own std::hash,
+    // boost::hash_combine-style - the same "hash the underlying value"
+    // idea a scoped enum's hash already reduces to, extended with the
+    // index the way std::hash<std::variant<Ts...>> itself is specified
+    // to work. A valueless Variant hashes as just the index term (no
+    // value to fold in) - unspecified precisely what that collides with
+    // is fine, the same way std::variant leaves its own valueless hash
+    // otherwise unconstrained beyond being consistent.
+    template <typename... Ts> struct hash<niches::Variant<Ts...>> {
+        fn operator()(const niches::Variant<Ts...>& v) const->std::size_t {
+            let seed = std::hash<std::size_t>{}(v.index());
+            if constexpr (niches::VariantLayout<Ts...>::needs_valueless) {
+                if (v.valueless_by_exception()) {
+                    return seed;
+                }
+            }
+            let value_hash = v.match([](const auto& value) -> std::size_t {
+                using T = std::remove_cvref_t<decltype(value)>;
+                return std::hash<T>{}(value);
+            });
+            return seed ^ (value_hash + 0x9e3779b9U + (seed << 6) + (seed >> 2));
+        }
+    };
+} // namespace std
 
 #pragma pop_macro("self")
 #pragma pop_macro("fn")

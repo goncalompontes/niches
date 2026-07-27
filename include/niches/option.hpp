@@ -222,31 +222,23 @@ namespace niches {
             return *self;
         }
 
-        // Variant's own copy ctor/assignment is unconditionally deleted
-        // (by design - see variant.hpp), so Option can't delegate to it
-        // directly. Drives its own copy through Inner::match() instead,
-        // the same "match is the underlying driver" principle as every
-        // other method here: extract-then-rebuild, not raw byte access.
-        // For reference T, "copying" correctly means pointing at the same
-        // referent (no ownership to duplicate) - the same lambda body
-        // works for both value and reference T with no explicit branch on
-        // is_reference_v<T> needed here.
+        // Variant<Ts...> now supports copy directly (conditionally, when
+        // every alternative is copy-constructible - see variant.hpp), so
+        // this is a plain forward to Inner's own copy constructor/
+        // assignment rather than a hand-rolled match()-based rebuild.
+        // For reference T, "copying" correctly means pointing at the
+        // same referent (no ownership to duplicate) - already exactly
+        // what Some<T>'s own reference member's copy does.
         Option(const Option& other)
             requires std::is_copy_constructible_v<T>
-            : inner(other.inner.match(
-                  [](const Some<T>& s) { return Inner::template create<Some<T>>(*s); },
-                  [](const None&) { return Inner::template create<None>(); })) {
+            : inner(other.inner) {
         }
 
         fn operator=(const Option& other)
             ->Option&
             requires std::is_copy_constructible_v<T>
         {
-            if (self != &other) {
-                self->inner = other.inner.match(
-                    [](const Some<T>& s) { return Inner::template create<Some<T>>(*s); },
-                    [](const None&) { return Inner::template create<None>(); });
-            }
+            self->inner = other.inner;
             return *self;
         }
 

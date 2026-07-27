@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 #include "niches/niches.hpp"
@@ -1261,7 +1263,16 @@ TEST_CASE("Variant<Ts...> move_construct_at/move-assignment through the new Args
         CHECK(TrackInt::int_destroyed == 0);
         c.if_let<TrackInt>([](TrackInt& t) { CHECK(t.value == 1); });
 
+        // Reset again right before the assignment under test, after d's
+        // own construction: TrackBool's constructor isn't marked
+        // noexcept, so construct<T> can't prove it's nothrow and builds
+        // it on the stack first before moving it into place (exactly
+        // mirroring std::variant's own documented behavior for a type
+        // whose nothrow-ness can't be proven) - a real, one-time extra
+        // move+destroy of that temporary, unrelated to the
+        // move-assignment this test is actually about.
         auto d = V::create<TrackBool>(false);
+        TrackBool::bool_destroyed = 0;
         d = std::move(c);
         CHECK(TrackInt::int_destroyed == 0);
         CHECK(TrackBool::bool_destroyed == 1); // d's old TrackBool(false), destroyed exactly once
@@ -1788,4 +1799,323 @@ TEST_CASE("Variant<Ts...>::match()/index() correctly dispatch across multiple "
     assigned = std::move(moved2);
     CHECK(assigned.index() == 67);
     CHECK(assigned.holds<Marker<66>>());
+}
+
+// needs_valueless_v<Ts...> - and hence Layout::needs_valueless - should
+// be true exactly when some alternative's move (or, if the pack is
+// copyable at all, copy) construction might throw, and false when every
+// alternative is provably safe - the exact boundary the exception-safety
+// mechanism below is built around.
+TEST_CASE("Variant<Ts...>::Layout::needs_valueless reflects whether any alternative's move or "
+          "copy construction could throw") {
+    struct NothrowType {
+        int v;
+        explicit NothrowType(int v) noexcept : v(v) {
+        }
+    };
+    struct ThrowingMoveType {
+        int v;
+        explicit ThrowingMoveType(int v) : v(v) {
+        }
+        ThrowingMoveType(ThrowingMoveType&&) noexcept(false) = default;
+    };
+    static_assert(!niches::needs_valueless_v<NothrowType, bool>);
+    static_assert(niches::needs_valueless_v<ThrowingMoveType, bool>);
+    static_assert(!niches::Variant<NothrowType, bool>::Layout::needs_valueless);
+    static_assert(niches::Variant<ThrowingMoveType, bool>::Layout::needs_valueless);
+    // A plain aggregate/hand-written constructor with no noexcept
+    // annotation at all is still classified as "doesn't need valueless"
+    // as long as its move constructor is - the common case this
+    // library's own construct<T> already builds a temporary for instead
+    // of needing the full valueless machinery (see the next test).
+    struct UnannotatedCtor {
+        int v;
+        explicit UnannotatedCtor(int v) : v(v) {
+        }
+    };
+    static_assert(!niches::needs_valueless_v<UnannotatedCtor, bool>);
+    CHECK(true);
+}
+
+// The original bug this whole mechanism exists to close, confirmed
+// separately under AddressSanitizer during development: construct<T>
+// used to mark an alternative active *before* actually constructing it,
+// so a throw partway through left the Variant's own destructor calling
+// ~T() on memory that was never constructed - manifesting as a genuine
+// double-free once the storage happened to hold stale, previously-freed
+// bytes. Surviving to the CHECK() calls below (rather than crashing or
+// silently corrupting the heap) is the regression guard.
+TEST_CASE("Variant<Ts...>::create<T> stays exception-safe when T's constructor throws") {
+    struct Thrower {
+        int* ptr = nullptr;
+        explicit Thrower(bool should_throw) {
+            if (should_throw) {
+                throw std::runtime_error("boom");
+            }
+            ptr = new int[4];
+        }
+        Thrower(Thrower&& other) noexcept(false) : ptr(other.ptr) {
+            other.ptr = nullptr;
+        }
+        ~Thrower() {
+            delete[] ptr;
+        }
+    };
+    using V = niches::Variant<bool, Thrower>;
+    static_assert(V::Layout::needs_valueless);
+
+    // Succeeds first, so a genuine heap-owning object actually goes
+    // through the safe (temporary-then-move) construction path once
+    // without incident before testing the failure case.
+    {
+        auto v = V::create<Thrower>(false);
+        CHECK(v.holds<Thrower>());
+        CHECK(!v.valueless_by_exception());
+    }
+
+    CHECK_THROWS_AS(V::create<Thrower>(true), std::runtime_error);
+}
+
+namespace throw_on_move {
+    // A move constructor that throws on demand (toggled via a shared
+    // flag), so assignment-time failure - as opposed to fresh-
+    // construction-time failure, already covered above - can be
+    // exercised precisely and deterministically. Namespace-scoped
+    // (rather than a TEST_CASE-local struct) purely because a local
+    // class can't have a static data member.
+    struct ThrowOnMove {
+        static inline bool next_move_throws = false;
+        int tag;
+        explicit ThrowOnMove(int t) : tag(t) {
+        }
+        ThrowOnMove(ThrowOnMove&& other) noexcept(false) : tag(other.tag) {
+            if (next_move_throws) {
+                next_move_throws = false;
+                throw std::runtime_error("move boom");
+            }
+        }
+        ThrowOnMove& operator=(ThrowOnMove&&) noexcept(false) = default;
+        bool operator==(const ThrowOnMove& o) const {
+            return tag == o.tag;
+        }
+    };
+} // namespace throw_on_move
+
+TEST_CASE("Variant<Ts...> move-assignment becomes valueless_by_exception() if the new "
+          "value's move constructor throws, rather than leaving the just-destroyed old "
+          "value's stale tag behind") {
+    using namespace throw_on_move;
+    using V = niches::Variant<bool, ThrowOnMove>;
+    static_assert(V::Layout::needs_valueless);
+
+    // Both constructed with next_move_throws still false (the default),
+    // so neither construction itself is what's under test here.
+    auto source = V::create<ThrowOnMove>(ThrowOnMove(7));
+    auto target = V::create<ThrowOnMove>(ThrowOnMove(1));
+
+    ThrowOnMove::next_move_throws = true;
+    CHECK_THROWS_AS(target = std::move(source), std::runtime_error);
+    CHECK(target.valueless_by_exception());
+    CHECK(target.index() == niches::variant_npos);
+
+    // Moving *from* an already-valueless source never attempts any
+    // construction at all, so it can never throw regardless of
+    // next_move_throws still being set.
+    auto another = V::create<bool>(false);
+    another = std::move(target);
+    CHECK(another.valueless_by_exception());
+    ThrowOnMove::next_move_throws = false;
+
+    // The Variant remains perfectly usable afterward - assigning a
+    // fresh value clears the valueless state.
+    another = V::create<bool>(true);
+    CHECK(!another.valueless_by_exception());
+    CHECK(another.holds<bool>());
+}
+
+TEST_CASE("Variant<Ts...> self-move-assignment (v = std::move(v)) is a safe no-op") {
+    using V = niches::Variant<int, bool>;
+
+    auto v = V::create<int>(42);
+    v = std::move(v);
+    CHECK(v.holds<int>());
+    v.if_let<int>([](int& i) { CHECK(i == 42); });
+
+    auto v2 = V::create<bool>(true);
+    v2 = std::move(v2);
+    CHECK(v2.holds<bool>());
+    v2.if_let<bool>([](bool& b) { CHECK(b); });
+}
+
+TEST_CASE("Variant<Ts...> supports copy construction/assignment when every alternative is "
+          "copy-constructible, independent of the original after copying") {
+    struct Point {
+        double x, y;
+        bool valid;
+    };
+    using V = niches::Variant<Point, int>;
+    static_assert(std::is_copy_constructible_v<V>);
+    static_assert(std::is_copy_assignable_v<V>);
+
+    auto v1 = V::create<Point>(Point{1.0, 2.0, true});
+    auto v2 = v1;
+    CHECK(v2.holds<Point>());
+    v2.if_let<Point>([](Point& p) { CHECK(p.x == 1.0); });
+    v1.if_let<Point>([](Point& p) { p.x = 99.0; });
+    v2.if_let<Point>([](Point& p) { CHECK(p.x == 1.0); }); // copy unaffected by mutating v1
+
+    auto v3 = V::create<int>(5);
+    v3 = v1;
+    CHECK(v3.holds<Point>());
+    v3.if_let<Point>([](Point& p) { CHECK(p.x == 99.0); });
+}
+
+TEST_CASE("Variant<Ts...> is not copyable when any alternative isn't copy-constructible, but "
+          "remains movable") {
+    struct MoveOnly {
+        int v;
+        explicit MoveOnly(int v) : v(v) {
+        }
+        MoveOnly(const MoveOnly&) = delete;
+        MoveOnly(MoveOnly&&) = default;
+    };
+    using V = niches::Variant<MoveOnly, int>;
+    static_assert(!std::is_copy_constructible_v<V>);
+    static_assert(!std::is_copy_assignable_v<V>);
+    static_assert(std::is_move_constructible_v<V>);
+    CHECK(true);
+}
+
+TEST_CASE("Variant<Ts...> copying a reference alternative copies the pointer - both copies "
+          "refer to the same referent") {
+    using V = niches::Variant<int&, double>;
+    int x = 10;
+    auto v1 = V::create<int&>(x);
+    auto v2 = v1;
+    v2.if_let<int&>([&](int& r) {
+        CHECK(&r == &x);
+        r = 20;
+    });
+    CHECK(x == 20);
+}
+
+TEST_CASE("Variant<Ts...>::swap() uses the same-alternative fast path (via the payload's own "
+          "swap) when both hold the same alternative, and a move-based exchange otherwise, "
+          "including self-swap and the ADL free swap()") {
+    struct Point {
+        double x, y;
+        bool valid;
+    };
+    using V = niches::Variant<Point, int>;
+
+    auto a = V::create<Point>(Point{1.0, 2.0, true});
+    auto b = V::create<Point>(Point{3.0, 4.0, false});
+    a.swap(b);
+    a.if_let<Point>([](Point& p) { CHECK(p.x == 3.0); });
+    b.if_let<Point>([](Point& p) { CHECK(p.x == 1.0); });
+
+    auto c = V::create<Point>(Point{5.0, 6.0, true});
+    auto d = V::create<int>(42);
+    c.swap(d);
+    CHECK(c.holds<int>());
+    CHECK(d.holds<Point>());
+    c.if_let<int>([](int& i) { CHECK(i == 42); });
+    d.if_let<Point>([](Point& p) { CHECK(p.x == 5.0); });
+
+    auto e = V::create<int>(7);
+    e.swap(e);
+    CHECK(e.holds<int>());
+    e.if_let<int>([](int& i) { CHECK(i == 7); });
+
+    auto f = V::create<int>(1);
+    auto g = V::create<int>(2);
+    using niches::swap;
+    swap(f, g);
+    f.if_let<int>([](int& i) { CHECK(i == 2); });
+    g.if_let<int>([](int& i) { CHECK(i == 1); });
+}
+
+TEST_CASE("Variant<Ts...>::operator==/!= compare by index first, then value - differing "
+          "alternatives are always unequal regardless of value") {
+    struct Point {
+        double x, y;
+        bool valid;
+        bool operator==(const Point&) const = default;
+    };
+    using V = niches::Variant<Point, int>;
+
+    auto a = V::create<int>(10);
+    auto b = V::create<int>(10);
+    auto c = V::create<int>(11);
+    auto d = V::create<Point>(Point{1, 2, true});
+    CHECK(a == b);
+    CHECK(a != c);
+    CHECK(a != d);
+    CHECK_FALSE(a == d);
+}
+
+TEST_CASE("Variant<Ts...>::operator<=> orders by index first, then value within a shared "
+          "index - mirroring both std::variant's own ordering and a plain enum's underlying-"
+          "value ordering") {
+    struct Point {
+        double x, y;
+        bool valid;
+        auto operator<=>(const Point&) const = default;
+        bool operator==(const Point&) const = default;
+    };
+    using V = niches::Variant<Point, int>;
+
+    auto a = V::create<int>(10);
+    auto b = V::create<int>(11);
+    auto c = V::create<Point>(Point{0, 0, false});
+    CHECK((a <=> b) < 0);
+    CHECK((b <=> a) > 0);
+    CHECK((a <=> a) == 0);
+    CHECK((c <=> a) < 0); // Point's index (0) sorts before int's index (1)
+    CHECK((a <=> c) > 0);
+}
+
+TEST_CASE("Variant<Ts...> valueless_by_exception() interacts correctly with comparison and "
+          "swap - two valueless Variants compare equal, and swapping a valueless Variant "
+          "with a live one correctly exchanges which side is valueless") {
+    using namespace throw_on_move;
+    using V = niches::Variant<bool, ThrowOnMove>;
+    static_assert(V::Layout::needs_valueless);
+
+    auto make_valueless = [](int tag) {
+        auto source = V::create<ThrowOnMove>(ThrowOnMove(tag));
+        auto v = V::create<bool>(true);
+        ThrowOnMove::next_move_throws = true;
+        try {
+            v = std::move(source);
+        } catch (const std::runtime_error&) {
+        }
+        return v;
+    };
+
+    auto p = make_valueless(1);
+    auto q = make_valueless(2);
+    CHECK(p.valueless_by_exception());
+    CHECK(q.valueless_by_exception());
+    CHECK(p == q); // both valueless - equal regardless of what made them so
+
+    auto live = V::create<bool>(false);
+    p.swap(live);
+    CHECK(!p.valueless_by_exception());
+    CHECK(live.valueless_by_exception());
+    p.if_let<bool>([](bool& b) { CHECK(!b); });
+}
+
+TEST_CASE("Variant<Ts...> is usable as a std::unordered_set key via the std::hash "
+          "specialization, hashing consistently with operator==") {
+    using V = niches::Variant<int, bool>;
+    std::unordered_set<V> s;
+    s.insert(V::create<int>(1));
+    s.insert(V::create<int>(2));
+    s.insert(V::create<int>(1)); // duplicate - must not grow the set
+    CHECK(s.size() == 2);
+    s.insert(V::create<bool>(true));
+    CHECK(s.size() == 3);
+    CHECK(s.count(V::create<int>(1)) == 1);
+    CHECK(s.count(V::create<int>(3)) == 0);
 }
