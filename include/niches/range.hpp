@@ -307,8 +307,7 @@ namespace niches {
     // available() below relies on that wraparound rather than working
     // around it.
     static fn constexpr total_patterns(std::size_t width)->std::uint64_t {
-        return width >= sizeof(std::uint64_t) ? std::uint64_t{0}
-                                              : (std::uint64_t{1} << (width * 8));
+        return width >= sizeof(std::uint64_t) ? std::uint64_t{0} : std::uint64_t{1} << (width * 8);
     }
 
     // How many distinct bit patterns a niche has left to give out. Used to
@@ -319,8 +318,8 @@ namespace niches {
     static fn constexpr available(Range range)->std::uint64_t {
         let total = total_patterns(range.width);
         let valid_span = range.valid_start <= range.valid_end
-                             ? (range.valid_end - range.valid_start + 1)
-                             : (total - range.valid_start) + (range.valid_end + 1);
+                             ? range.valid_end - range.valid_start + 1
+                             : total - range.valid_start + range.valid_end + 1;
         return total - valid_span;
     }
 
@@ -343,8 +342,8 @@ namespace niches {
     static fn constexpr value_in_range(std::uint64_t value, std::uint64_t valid_start,
                                        std::uint64_t valid_end)
         ->bool {
-        return valid_start <= valid_end ? (value >= valid_start && value <= valid_end)
-                                        : (value >= valid_start || value <= valid_end);
+        return valid_start <= valid_end ? value >= valid_start && value <= valid_end
+                                        : value >= valid_start || value <= valid_end;
     }
 
     static fn constexpr align_up(std::size_t offset, std::size_t alignment)->std::size_t {

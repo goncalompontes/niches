@@ -250,7 +250,7 @@ namespace niches {
     constexpr fn discriminant_width() -> std::size_t {
         constexpr let min_for_count = Count <= 256     ? std::size_t{1}
                                       : Count <= 65536 ? std::size_t{2}
-                                      : std::uint64_t{Count} <= (std::uint64_t{1} << 32)
+                                      : std::uint64_t{Count} <= std::uint64_t{1} << 32
                                           ? std::size_t{4}
                                           : std::size_t{8};
         return min_for_count > Align ? min_for_count : Align;
@@ -258,9 +258,9 @@ namespace niches {
 
     template <std::size_t Count, std::size_t Align>
     using DiscriminantType = std::conditional_t<
-        (discriminant_width<Count, Align>() <= 1), std::uint8_t,
-        std::conditional_t<(discriminant_width<Count, Align>() <= 2), std::uint16_t,
-                           std::conditional_t<(discriminant_width<Count, Align>() <= 4),
+        discriminant_width<Count, Align>() <= 1, std::uint8_t,
+        std::conditional_t<discriminant_width<Count, Align>() <= 2, std::uint16_t,
+                           std::conditional_t<discriminant_width<Count, Align>() <= 4,
                                               std::uint32_t, std::uint64_t>>>;
 
     // Implementation detail for match()'s overload-set dispatch (the
@@ -387,7 +387,7 @@ namespace niches {
                          Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
             : Variant() {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            self->template construct<T>(std::forward<Args>(args)...);
+            self->construct<T>(std::forward<Args>(args)...);
         }
 
         // A reference-typed alternative can't be constructed the same
@@ -422,7 +422,7 @@ namespace niches {
         explicit Variant(std::in_place_type_t<T>, std::type_identity_t<T> referent) noexcept
             : Variant() {
             static_assert(is_alternative_v<T, Ts...>, "T is not an alternative of this Variant");
-            self->template construct<T>(std::forward<T>(referent));
+            self->construct<T>(std::forward<T>(referent));
         }
 
         // Only offered at all when every alternative is copy-
@@ -538,7 +538,7 @@ namespace niches {
                         return;
                     }
                 }
-                self->template swap_same_index<0>(other, self_active);
+                self->swap_same_index<0>(other, self_active);
                 return;
             }
             Variant tmp(std::move(other));
@@ -574,8 +574,8 @@ namespace niches {
             if constexpr (Layout::needs_valueless) {
                 self->mark_valueless();
             }
-            self->template construct<T>(std::forward<Args>(args)...);
-            return self->template payload_ref<index_of_v<T, Ts...>>();
+            self->construct<T>(std::forward<Args>(args)...);
+            return self->payload_ref<index_of_v<T, Ts...>>();
         }
 
         // Reference-alternative counterpart, same reasoning as the
@@ -591,8 +591,8 @@ namespace niches {
             if constexpr (Layout::needs_valueless) {
                 self->mark_valueless();
             }
-            self->template construct<T>(std::forward<T>(referent));
-            return self->template payload_ref<index_of_v<T, Ts...>>();
+            self->construct<T>(std::forward<T>(referent));
+            return self->payload_ref<index_of_v<T, Ts...>>();
         }
 
         // Requires every alternative to support == (an ad-hoc concept
@@ -618,7 +618,7 @@ namespace niches {
                     return true;
                 }
             }
-            return self->template equals_at<0>(other, self_active);
+            return self->equals_at<0>(other, self_active);
         }
 
         fn operator!=(const Variant& other) const->bool
@@ -640,8 +640,7 @@ namespace niches {
     case (Base + (I)):                                                                             \
         if constexpr ((Base + (I)) < n) {                                                          \
             constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
-            return Ordering(self->template payload_ref<idx>() <=>                                  \
-                            other.template payload_ref<idx>());                                    \
+            return Ordering(self->payload_ref<idx>() <=> other.payload_ref<idx>());                \
         } else {                                                                                   \
             return Ordering(std::strong_ordering::equal);                                          \
         }
@@ -680,8 +679,7 @@ namespace niches {
                 NICHES_CMP_CASE(31)
             default:
                 if constexpr (Base + dispatch_switch_chunk < n) {
-                    return self->template compare_at<Base + dispatch_switch_chunk, Ordering>(
-                        other, active);
+                    return self->compare_at<Base + dispatch_switch_chunk, Ordering>(other, active);
                 }
                 return Ordering(std::strong_ordering::equal);
             }
@@ -1047,7 +1045,7 @@ namespace niches {
             } else if constexpr (I != Layout::donor) {
                 constexpr let niche = Niche<typename Layout::Donor>::range;
                 self->write_bytes(&self->storage_[niche.offset], niche.width,
-                                  self->template non_donor_sentinel<I>());
+                                  self->non_donor_sentinel<I>());
             }
         }
 
@@ -1118,11 +1116,11 @@ namespace niches {
             constexpr let i = index_of_v<T, Ts...>;
             constexpr let offset = payload_offset<i>();
             if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
-                self->template mark_active<i>();
+                self->mark_active<i>();
                 ::new (static_cast<void*>(&self->storage_[offset])) T(std::forward<Args>(args)...);
             } else if constexpr (std::is_nothrow_move_constructible_v<T>) {
                 T tmp(std::forward<Args>(args)...);
-                self->template mark_active<i>();
+                self->mark_active<i>();
                 ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(tmp));
             } else {
                 static_assert(
@@ -1134,7 +1132,7 @@ namespace niches {
                 T tmp(std::forward<Args>(args)...);
                 self->mark_valueless();
                 ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(tmp));
-                self->template mark_active<i>();
+                self->mark_active<i>();
             }
         }
 
@@ -1149,7 +1147,7 @@ namespace niches {
         fn construct(T referent) noexcept -> void {
             using Referent = std::remove_reference_t<T>;
             constexpr let i = index_of_v<T, Ts...>;
-            self->template mark_active<i>();
+            self->mark_active<i>();
             constexpr let offset = payload_offset<i>();
             Referent* ptr = &referent;
             ::new (static_cast<void*>(&self->storage_[offset])) Referent*(ptr);
@@ -1210,14 +1208,14 @@ namespace niches {
                     // at compile time rather than merely hoping the
                     // compiler inlines it.
                     constexpr let total = total_patterns(niche.width);
-                    constexpr let mask = total == 0 ? ~std::uint64_t{0} : (total - 1);
+                    constexpr let mask = total == 0 ? ~std::uint64_t{0} : total - 1;
                     let rank = (tag - niche.valid_end - 1) & mask;
                     if constexpr (Layout::needs_valueless) {
                         if (rank == sizeof...(Ts) - 1) {
                             return variant_npos;
                         }
                     }
-                    return self->template rank_to_index_switch<0>(rank);
+                    return self->rank_to_index_switch<0>(rank);
                 }
             }
         }
@@ -1335,7 +1333,7 @@ namespace niches {
                     return;
                 }
             }
-            self->template move_construct_at<0>(other, other_active);
+            self->move_construct_at<0>(other, other_active);
         }
 
         // Routes through construct<T> rather than placement-newing
@@ -1368,9 +1366,9 @@ namespace niches {
                 using Referent = std::remove_reference_t<T>;                                       \
                 Referent* ptr =                                                                    \
                     *std::launder(reinterpret_cast<Referent**>(&other.storage_[offset]));          \
-                self->template construct<T>(static_cast<T>(*ptr));                                 \
+                self->construct<T>(static_cast<T>(*ptr));                                          \
             } else {                                                                               \
-                self->template construct<T>(                                                       \
+                self->construct<T>(                                                                \
                     std::move(*std::launder(reinterpret_cast<T*>(&other.storage_[offset]))));      \
             }                                                                                      \
             return;                                                                                \
@@ -1412,9 +1410,8 @@ namespace niches {
                 NICHES_MOVE_CASE(31)
             default:
                 if constexpr (Base + dispatch_switch_chunk < n) {
-                    self->template move_construct_at<Base + dispatch_switch_chunk>(other, active);
+                    self->move_construct_at<Base + dispatch_switch_chunk>(other, active);
                 }
-                return;
             }
 #undef NICHES_MOVE_CASE
         }
@@ -1433,7 +1430,7 @@ namespace niches {
                     return;
                 }
             }
-            self->template copy_construct_at<0>(other, other_active);
+            self->copy_construct_at<0>(other, other_active);
         }
 
         template <std::size_t Base>
@@ -1450,9 +1447,9 @@ namespace niches {
                 using Referent = std::remove_reference_t<T>;                                       \
                 Referent* ptr =                                                                    \
                     *std::launder(reinterpret_cast<Referent* const*>(&other.storage_[offset]));    \
-                self->template construct<T>(static_cast<T>(*ptr));                                 \
+                self->construct<T>(static_cast<T>(*ptr));                                          \
             } else {                                                                               \
-                self->template construct<T>(                                                       \
+                self->construct<T>(                                                                \
                     *std::launder(reinterpret_cast<const T*>(&other.storage_[offset])));           \
             }                                                                                      \
             return;                                                                                \
@@ -1494,9 +1491,8 @@ namespace niches {
                 NICHES_COPY_CASE(31)
             default:
                 if constexpr (Base + dispatch_switch_chunk < n) {
-                    self->template copy_construct_at<Base + dispatch_switch_chunk>(other, active);
+                    self->copy_construct_at<Base + dispatch_switch_chunk>(other, active);
                 }
-                return;
             }
 #undef NICHES_COPY_CASE
         }
@@ -1518,7 +1514,7 @@ namespace niches {
         if constexpr ((Base + (I)) < n) {                                                          \
             constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
             using std::swap;                                                                       \
-            swap(self->template payload_ref<idx>(), other.template payload_ref<idx>());            \
+            swap(self->payload_ref<idx>(), other.payload_ref<idx>());                              \
             return;                                                                                \
         } else {                                                                                   \
             return;                                                                                \
@@ -1558,9 +1554,8 @@ namespace niches {
                 NICHES_SWAP_CASE(31)
             default:
                 if constexpr (Base + dispatch_switch_chunk < n) {
-                    self->template swap_same_index<Base + dispatch_switch_chunk>(other, active);
+                    self->swap_same_index<Base + dispatch_switch_chunk>(other, active);
                 }
-                return;
             }
 #undef NICHES_SWAP_CASE
         }
@@ -1572,7 +1567,7 @@ namespace niches {
     case (Base + (I)):                                                                             \
         if constexpr ((Base + (I)) < n) {                                                          \
             constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
-            return self->template payload_ref<idx>() == other.template payload_ref<idx>();         \
+            return self->payload_ref<idx>() == other.payload_ref<idx>();                           \
         } else {                                                                                   \
             return false;                                                                          \
         }
@@ -1611,7 +1606,7 @@ namespace niches {
                 NICHES_EQ_CASE(31)
             default:
                 if constexpr (Base + dispatch_switch_chunk < n) {
-                    return self->template equals_at<Base + dispatch_switch_chunk>(other, active);
+                    return self->equals_at<Base + dispatch_switch_chunk>(other, active);
                 }
                 return false;
             }
@@ -1619,7 +1614,7 @@ namespace niches {
         }
 
         fn destroy() noexcept -> void {
-            self->template destroy_at<0>(self->active_index());
+            self->destroy_at<0>(self->active_index());
         }
 
         // A reference alternative has nothing to destroy - references
@@ -1676,9 +1671,8 @@ namespace niches {
                 NICHES_DESTROY_CASE(31)
             default:
                 if constexpr (Base + dispatch_switch_chunk < n) {
-                    self->template destroy_at<Base + dispatch_switch_chunk>(active);
+                    self->destroy_at<Base + dispatch_switch_chunk>(active);
                 }
-                return;
             }
 #undef NICHES_DESTROY_CASE
         }
@@ -1786,31 +1780,32 @@ namespace niches {
     }
 } // namespace niches
 
-namespace std {
-    // Combines index()'s hash with the active value's own std::hash,
-    // boost::hash_combine-style - the same "hash the underlying value"
-    // idea a scoped enum's hash already reduces to, extended with the
-    // index the way std::hash<std::variant<Ts...>> itself is specified
-    // to work. A valueless Variant hashes as just the index term (no
-    // value to fold in) - unspecified precisely what that collides with
-    // is fine, the same way std::variant leaves its own valueless hash
-    // otherwise unconstrained beyond being consistent.
-    template <typename... Ts> struct hash<niches::Variant<Ts...>> {
-        fn operator()(const niches::Variant<Ts...>& v) const->std::size_t {
-            let seed = std::hash<std::size_t>{}(v.index());
-            if constexpr (niches::VariantLayout<Ts...>::needs_valueless) {
-                if (v.valueless_by_exception()) {
-                    return seed;
-                }
+// Combines index()'s hash with the active value's own std::hash,
+// boost::hash_combine-style - the same "hash the underlying value"
+// idea a scoped enum's hash already reduces to, extended with the
+// index the way std::hash<std::variant<Ts...>> itself is specified
+// to work. A valueless Variant hashes as just the index term (no
+// value to fold in) - unspecified precisely what that collides with
+// is fine, the same way std::variant leaves its own valueless hash
+// otherwise unconstrained beyond being consistent. Specialized via a
+// qualified name (std::hash<...>) rather than reopening namespace std,
+// per the standard's own allowance for a template specialization's own
+// enclosing-namespace declaration to be elided when it's unambiguous.
+template <typename... Ts> struct std::hash<niches::Variant<Ts...>> {
+    fn operator()(const niches::Variant<Ts...>& v) const->std::size_t {
+        let seed = std::hash<std::size_t>{}(v.index());
+        if constexpr (niches::VariantLayout<Ts...>::needs_valueless) {
+            if (v.valueless_by_exception()) {
+                return seed;
             }
-            let value_hash = v.match([](const auto& value) -> std::size_t {
-                using T = std::remove_cvref_t<decltype(value)>;
-                return std::hash<T>{}(value);
-            });
-            return seed ^ (value_hash + 0x9e3779b9U + (seed << 6) + (seed >> 2));
         }
-    };
-} // namespace std
+        let value_hash = v.match([](const auto& value) -> std::size_t {
+            using T = std::remove_cvref_t<decltype(value)>;
+            return std::hash<T>{}(value);
+        });
+        return seed ^ (value_hash + 0x9e3779b9U + (seed << 6) + (seed >> 2));
+    }
+};
 
 #pragma pop_macro("self")
 #pragma pop_macro("fn")
