@@ -425,6 +425,44 @@ namespace niches {
             self->construct<T>(std::forward<T>(referent));
         }
 
+        // Direct single-value construction: Variant<Ts...>(value) or Variant<Ts...>{value} for a
+        // value that IS exactly one of Ts..., without the std::in_place_type_t<T> tag. Constrained
+        // via is_alternative_v (exact type match, std::remove_cvref_t<T> literally equal to some
+        // Ts) rather than a broader is_constructible_v check, specifically so this can never
+        // introduce ambiguity: if it accepted anything merely convertible to some Ts, two
+        // different alternatives could plausibly both claim the same argument - the classic
+        // multi-alternative-converting-constructor footgun std::variant's own equivalent
+        // constructor needs a much heavier "best match via an imaginary overload set" rule to
+        // guard against. Exact-type matching sidesteps that entirely: at most one Ts can ever
+        // equal std::remove_cvref_t<T>, since AllDistinct<Ts...> (the static_assert at the top of
+        // this class) already guarantees no duplicates - so is_alternative_v is trivially
+        // unambiguous by construction, no overload-resolution machinery required.
+        //
+        // Also never collides with the copy/move constructors above/below: Variant<Ts...> itself
+        // is essentially never one of its own Ts... (nesting a Variant as its own alternative is
+        // legal but not a case this needs to special-case away), so is_alternative_v rejects it
+        // for that T and copy/move resolve exactly as they did before this existed.
+        //
+        // std::remove_cvref_t<T> is never itself a reference type, so this can't reach a
+        // reference-typed alternative (T = U& or U&&) - those still require the tag-based
+        // constructor above, which needs the explicit tag to apply the reference-specific
+        // deduction/binding rules (see its own comment); that's an accepted, narrow limitation,
+        // not an oversight.
+        //
+        // Explicit, not implicit: same reasoning as this project's Option<T>/Result<T,E>
+        // single-value constructors elsewhere in this codebase - a silent implicit conversion
+        // (e.g. a function returning Variant<Ts...> via `return some_value;`, or a bare T
+        // accepted where a Variant<Ts...> parameter is expected) is exactly the kind of surprise
+        // this stays explicit to avoid. Variant<Ts...>{value} at the call site is still one
+        // token shorter than the std::in_place_type_t<T> form for the common case of wrapping a
+        // single already-built value, without opening that door.
+        template <typename T>
+            requires is_alternative_v<std::remove_cvref_t<T>, Ts...>
+        explicit Variant(T&& value) noexcept(
+            std::is_nothrow_constructible_v<std::remove_cvref_t<T>, T>)
+            : Variant(std::in_place_type<std::remove_cvref_t<T>>, std::forward<T>(value)) {
+        }
+
         // Only offered at all when every alternative is copy-
         // constructible - this library's public API is entirely type-
         // based, and a reference alternative copies as a pointer copy
