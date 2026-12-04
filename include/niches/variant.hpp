@@ -163,6 +163,25 @@ namespace niches {
         static constexpr let donor = donor_index<Ts...>();
         using Donor = std::tuple_element_t<donor, std::tuple<Ts...>>;
 
+        // Whether every alternative is a zero-size empty type. A
+        // reference alternative's StorageRepresentation is always the
+        // pointer it's actually stored as - never empty - so this can
+        // only be true when Ts... is entirely non-reference, genuinely
+        // empty types. Lets storage_ collapse to the same zero-size Unit
+        // placeholder DiscriminantStorage already uses below, rather than
+        // reserving a real byte no alternative ever writes to (see the
+        // class's own storage_ declaration). Deliberately independent of
+        // niche_optimizable: an empty type structurally can never donate
+        // a niche (nothing inside it for find_niche to find - see
+        // range.hpp), so the two are mutually exclusive whenever
+        // sizeof...(Ts) > 1. The only overlap is the single-alternative,
+        // no-valueless-needed case, where this is a no-op - that case is
+        // already minimal regardless (sizeof(Variant<T>) bottoms out at
+        // the language's own "every complete object type is at least 1
+        // byte" floor either way).
+        static constexpr let all_payloads_empty =
+            ((effective_payload_size<StorageRepresentation<Ts>> == 0) && ...);
+
         // Whether this Variant needs to be able to represent a
         // "valueless" state - see needs_valueless_v above - and, when it
         // does, how many extra distinct states that costs on top of
@@ -927,6 +946,25 @@ namespace niches {
             }
         }
 
+        // Address of storage_'s first byte, regardless of whether it's
+        // actually a real byte buffer or the zero-size Unit placeholder
+        // (see VariantLayout::all_payloads_empty) - every access into
+        // storage_ goes through this, so which one it actually is never
+        // leaks into a call site as a raw array-vs-not distinction. Safe
+        // specifically because every offset ever added to this is
+        // provably 0 whenever storage_ is actually Unit: that only
+        // happens when every alternative is empty, which forces
+        // niche_optimizable false (an empty alternative can never donate
+        // a niche to derive a nonzero payload_offset from) except for the
+        // single-alternative, no-valueless-needed case, where
+        // payload_offset<I>() returns 0 unconditionally anyway - see
+        // payload_offset's own comment.
+        template <typename Self> fn storage_bytes(this Self&& that) -> decltype(auto) {
+            constexpr let is_const_self = std::is_const_v<std::remove_reference_t<Self>>;
+            using Byte = std::conditional_t<is_const_self, const unsigned char, unsigned char>;
+            return reinterpret_cast<Byte*>(&that.storage_);
+        }
+
         // Extracts a reference to alternative I's payload, laundering
         // through the same reinterpret_cast (and double-pointer-dereference
         // for a reference alternative, recovering the referent from the
@@ -952,10 +990,10 @@ namespace niches {
             if constexpr (std::is_reference_v<T>) {
                 using Referent = std::remove_reference_t<T>;
                 using Ptr = std::conditional_t<is_const_self, Referent* const*, Referent**>;
-                return **std::launder(reinterpret_cast<Ptr>(&that.storage_[offset]));
+                return **std::launder(reinterpret_cast<Ptr>(that.storage_bytes() + offset));
             } else {
                 using Ptr = std::conditional_t<is_const_self, const T*, T*>;
-                return *std::launder(reinterpret_cast<Ptr>(&that.storage_[offset]));
+                return *std::launder(reinterpret_cast<Ptr>(that.storage_bytes() + offset));
             }
         }
 
@@ -1082,7 +1120,7 @@ namespace niches {
                 self->index_ = static_cast<Discriminant>(I);
             } else if constexpr (I != Layout::donor) {
                 constexpr let niche = Niche<typename Layout::Donor>::range;
-                self->write_bytes(&self->storage_[niche.offset], niche.width,
+                self->write_bytes(self->storage_bytes() + niche.offset, niche.width,
                                   self->non_donor_sentinel<I>());
             }
         }
@@ -1099,7 +1137,7 @@ namespace niches {
                 self->index_ = static_cast<Discriminant>(sizeof...(Ts));
             } else {
                 constexpr let niche = Niche<typename Layout::Donor>::range;
-                self->write_bytes(&self->storage_[niche.offset], niche.width,
+                self->write_bytes(self->storage_bytes() + niche.offset, niche.width,
                                   nth_spare_value(niche, sizeof...(Ts) - 1));
             }
         }
@@ -1155,11 +1193,12 @@ namespace niches {
             constexpr let offset = payload_offset<i>();
             if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
                 self->mark_active<i>();
-                ::new (static_cast<void*>(&self->storage_[offset])) T(std::forward<Args>(args)...);
+                ::new (static_cast<void*>(self->storage_bytes() + offset))
+                    T(std::forward<Args>(args)...);
             } else if constexpr (std::is_nothrow_move_constructible_v<T>) {
                 T tmp(std::forward<Args>(args)...);
                 self->mark_active<i>();
-                ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(tmp));
+                ::new (static_cast<void*>(self->storage_bytes() + offset)) T(std::move(tmp));
             } else {
                 static_assert(
                     Layout::needs_valueless,
@@ -1169,7 +1208,7 @@ namespace niches {
                     "constructor isn't nothrow.");
                 T tmp(std::forward<Args>(args)...);
                 self->mark_valueless();
-                ::new (static_cast<void*>(&self->storage_[offset])) T(std::move(tmp));
+                ::new (static_cast<void*>(self->storage_bytes() + offset)) T(std::move(tmp));
                 self->mark_active<i>();
             }
         }
@@ -1188,7 +1227,7 @@ namespace niches {
             self->mark_active<i>();
             constexpr let offset = payload_offset<i>();
             Referent* ptr = &referent;
-            ::new (static_cast<void*>(&self->storage_[offset])) Referent*(ptr);
+            ::new (static_cast<void*>(self->storage_bytes() + offset)) Referent*(ptr);
         }
 
         // Which alternative is active right now. For the tagged layout
@@ -1213,7 +1252,7 @@ namespace niches {
                 return 0;
             } else {
                 constexpr let niche = Niche<typename Layout::Donor>::range;
-                let tag = read_bytes(&self->storage_[niche.offset], niche.width);
+                let tag = read_bytes(self->storage_bytes() + niche.offset, niche.width);
                 if constexpr (sizeof...(Ts) == 1) {
                     // needs_valueless is true here (the branch above
                     // already ruled out the alternative) - the donor's
@@ -1403,11 +1442,11 @@ namespace niches {
             if constexpr (std::is_reference_v<T>) {                                                \
                 using Referent = std::remove_reference_t<T>;                                       \
                 Referent* ptr =                                                                    \
-                    *std::launder(reinterpret_cast<Referent**>(&other.storage_[offset]));          \
+                    *std::launder(reinterpret_cast<Referent**>(other.storage_bytes() + offset));   \
                 self->construct<T>(static_cast<T>(*ptr));                                          \
             } else {                                                                               \
-                self->construct<T>(                                                                \
-                    std::move(*std::launder(reinterpret_cast<T*>(&other.storage_[offset]))));      \
+                self->construct<T>(std::move(                                                      \
+                    *std::launder(reinterpret_cast<T*>(other.storage_bytes() + offset))));         \
             }                                                                                      \
             return;                                                                                \
         } else {                                                                                   \
@@ -1483,12 +1522,12 @@ namespace niches {
             constexpr let offset = payload_offset<idx>();                                          \
             if constexpr (std::is_reference_v<T>) {                                                \
                 using Referent = std::remove_reference_t<T>;                                       \
-                Referent* ptr =                                                                    \
-                    *std::launder(reinterpret_cast<Referent* const*>(&other.storage_[offset]));    \
+                Referent* ptr = *std::launder(                                                     \
+                    reinterpret_cast<Referent* const*>(other.storage_bytes() + offset));           \
                 self->construct<T>(static_cast<T>(*ptr));                                          \
             } else {                                                                               \
                 self->construct<T>(                                                                \
-                    *std::launder(reinterpret_cast<const T*>(&other.storage_[offset])));           \
+                    *std::launder(reinterpret_cast<const T*>(other.storage_bytes() + offset)));    \
             }                                                                                      \
             return;                                                                                \
         } else {                                                                                   \
@@ -1668,7 +1707,8 @@ namespace niches {
             constexpr let idx = Base + (I) < n ? Base + (I) : 0;                                   \
             using T = std::tuple_element_t<idx, std::tuple<Ts...>>;                                \
             if constexpr (!std::is_reference_v<T>) {                                               \
-                std::launder(reinterpret_cast<T*>(&self->storage_[payload_offset<idx>()]))->~T();  \
+                std::launder(reinterpret_cast<T*>(self->storage_bytes() + payload_offset<idx>()))  \
+                    ->~T();                                                                        \
             }                                                                                      \
             return;                                                                                \
         } else {                                                                                   \
@@ -1719,8 +1759,19 @@ namespace niches {
         static constexpr let storage_align = std::max({alignof(StorageRepresentation<Ts>)...});
         using DiscriminantStorage = std::conditional_t<is_niche_optimized, Unit, Discriminant>;
 
+        // Collapses to the zero-size Unit placeholder - same trick as
+        // DiscriminantStorage above - whenever every alternative is empty
+        // (Layout::all_payloads_empty): nothing is ever actually
+        // placement-new'd into real bytes there (an empty type's
+        // constructor/destructor write nothing), so reserving
+        // storage_size real bytes for it would only ever be dead weight.
+        // Every access into storage_ goes through storage_bytes() above,
+        // which is agnostic to which of the two this actually is.
+        using StorageBuffer =
+            std::conditional_t<Layout::all_payloads_empty, Unit, unsigned char[storage_size]>;
+
         [[no_unique_address]] DiscriminantStorage index_;
-        alignas(storage_align) unsigned char storage_[storage_size];
+        [[no_unique_address]] alignas(storage_align) StorageBuffer storage_;
     };
 
     // Variant<Ts...>'s own niche. Three cases, the first two ultimately

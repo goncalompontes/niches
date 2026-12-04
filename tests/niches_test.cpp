@@ -2246,3 +2246,72 @@ TEST_CASE("Variant<Ts...> is usable as a std::unordered_set key via the std::has
     CHECK(s.count(V(std::in_place_type<int>, 1)) == 1);
     CHECK(s.count(V(std::in_place_type<int>, 3)) == 0);
 }
+
+TEST_CASE("Variant<Ts...> where every alternative is empty collapses storage_ entirely - "
+          "sizeof matches a hand-rolled enum with the same alternative count, not a wasted "
+          "extra payload byte on top of the discriminant") {
+    struct EmptyA {
+        bool operator==(const EmptyA&) const = default;
+    };
+    struct EmptyB {
+        bool operator==(const EmptyB&) const = default;
+    };
+    struct EmptyC {
+        bool operator==(const EmptyC&) const = default;
+    };
+    using V = niches::Variant<EmptyA, EmptyB, EmptyC>;
+
+    static_assert(niches::VariantLayout<EmptyA, EmptyB, EmptyC>::all_payloads_empty);
+    static_assert(!V::is_niche_optimized); // no empty alternative can ever donate a niche
+    CHECK(sizeof(V) == 1);
+
+    auto a = V(std::in_place_type<EmptyA>);
+    auto b = V(std::in_place_type<EmptyB>);
+    auto c = V(std::in_place_type<EmptyC>);
+    CHECK(a.holds<EmptyA>());
+    CHECK(b.holds<EmptyB>());
+    CHECK(c.holds<EmptyC>());
+    CHECK(a.index() == 0);
+    CHECK(b.index() == 1);
+    CHECK(c.index() == 2);
+
+    auto moved = std::move(a);
+    CHECK(moved.holds<EmptyA>());
+
+    auto copied = b;
+    CHECK(copied.holds<EmptyB>());
+    CHECK(copied == b);
+    CHECK(copied != c);
+
+    b.emplace<EmptyC>();
+    CHECK(b.holds<EmptyC>());
+}
+
+TEST_CASE("Variant<Ts...> nesting an all-empty Variant inside another Variant still collapses "
+          "to a single byte - the outer Variant reuses the inner's own spare tag patterns as "
+          "its niche, exactly like Option<Option<T>> nesting for free") {
+    struct Empty1 {};
+    struct Empty2 {};
+    struct Empty3 {};
+    struct Empty4 {};
+    struct Empty5 {};
+    struct Empty6 {};
+    using Inner = niches::Variant<Empty4, Empty5, Empty6>;
+    using Outer = niches::Variant<Inner, Empty1, Empty2, Empty3>;
+
+    static_assert(niches::VariantLayout<Empty4, Empty5, Empty6>::all_payloads_empty);
+    CHECK(sizeof(Inner) == 1);
+    CHECK(sizeof(Outer) == 1);
+    CHECK(Outer::is_niche_optimized); // composes via Inner's own spare patterns, not a new tag
+
+    auto o1 = Outer(std::in_place_type<Inner>, Inner(std::in_place_type<Empty5>));
+    auto o2 = Outer(std::in_place_type<Empty1>);
+    auto o3 = Outer(std::in_place_type<Empty2>);
+    auto o4 = Outer(std::in_place_type<Empty3>);
+    CHECK(o1.holds<Inner>());
+    CHECK(o2.holds<Empty1>());
+    CHECK(o3.holds<Empty2>());
+    CHECK(o4.holds<Empty3>());
+
+    o1.if_let<Inner>([](Inner& inner) { CHECK(inner.holds<Empty5>()); });
+}
